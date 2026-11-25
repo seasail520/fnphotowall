@@ -101,6 +101,25 @@
             </button>
           </div>
           <div class="pathbar" id="pathbar"></div>
+          <div class="sort-wrap">
+            <button class="nav-btn" id="folderSort" aria-label="排序方式" title="排序方式" aria-haspopup="true" aria-expanded="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M7 4v16"/><path d="M4 7l3-3 3 3"/>
+                <path d="M17 20V4"/><path d="M20 17l-3 3-3-3"/>
+              </svg>
+            </button>
+            <div class="sort-pop" id="sortPop" hidden role="menu">
+              <div class="sort-pop-title">排序方式</div>
+              <button class="sort-item" data-sort="name" role="menuitem"><span>文件名</span><i class="sort-tick"></i></button>
+              <button class="sort-item" data-sort="size" role="menuitem"><span>大小</span><i class="sort-tick"></i></button>
+              <button class="sort-item" data-sort="mtime" role="menuitem"><span>修改时间</span><i class="sort-tick"></i></button>
+              <div class="sort-pop-sep"></div>
+              <button class="sort-item" data-sort-dir="toggle" role="menuitem">
+                <span id="sortDirLabel">升序</span>
+                <i class="sort-dir" id="sortDirIcon">↑</i>
+              </button>
+            </div>
+          </div>
           <button class="nav-btn wide" id="copyPath" aria-label="复制地址" title="复制当前文件夹地址" disabled>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M6.5 15H5.8A1.8 1.8 0 0 1 4 13.2V5.8A1.8 1.8 0 0 1 5.8 4h7.4A1.8 1.8 0 0 1 15 5.8v.7"/>
@@ -170,16 +189,16 @@
   <div class="viewer-bg" id="viewerBg"></div>
 
   <div class="viewer-top">
+    <div class="viewer-tools">
+      <button class="round-btn" id="vClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+      <button class="round-btn text" id="vOne" title="按 100% 像素显示（1:1）">1:1</button>
+    </div>
     <div class="viewer-title">
       <strong id="vName">—</strong>
       <span id="vMeta"></span>
       <span class="viewer-path" id="vPath"></span>
-    </div>
-    <div class="viewer-tools">
-      <button class="round-btn text" id="vOne" title="按 100% 像素显示（1:1）">1:1</button>
-      <button class="round-btn" id="vClose" aria-label="关闭">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-      </button>
     </div>
   </div>
 

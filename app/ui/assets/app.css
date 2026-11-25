@@ -516,7 +516,15 @@ img, video { display: block; max-width: 100%; }
   gap: 12px;
   padding: calc(12px + env(safe-area-inset-top, 0px)) clamp(14px, 3vw, 26px) 8px;
 }
-.viewer-title { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.viewer-title {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: auto;       /* 关闭/1:1 在左，信息区推到右侧 */
+  align-items: flex-end;   /* 文件名、尺寸、路径右对齐 */
+  text-align: right;
+}
 .viewer-title strong {
   font-size: 14px;
   font-weight: 600;
@@ -1446,3 +1454,62 @@ html[data-theme="light"] .btn.primary {
   pointer-events: none;
 }
 .ultra-hint.gone { opacity: 0; }
+
+/* ============ 文件夹排序 ============ */
+.sort-wrap { position: relative; flex: 0 0 auto; }
+.sort-pop {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  min-width: 156px;
+  padding: 6px;
+  border-radius: 13px;
+  background: var(--bg-2);
+  border: 1px solid var(--stroke-strong);
+  box-shadow: var(--shadow);
+  animation: sortPopIn .15s var(--ease);
+}
+@keyframes sortPopIn {
+  from { opacity: 0; transform: translateY(-5px); }
+}
+.sort-pop-title {
+  padding: 6px 10px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  color: var(--muted-2);
+}
+.sort-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+  color: var(--text);
+  text-align: left;
+  transition: background .14s var(--ease);
+}
+.sort-item:hover { background: var(--surface-2); }
+.sort-item.is-on { color: var(--mint); }
+.sort-tick::before { content: "✓"; }
+.sort-tick {
+  font-style: normal;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0;
+}
+.sort-item.is-on .sort-tick { opacity: 1; }
+.sort-pop-sep {
+  height: 1px;
+  margin: 6px 4px;
+  background: var(--stroke);
+}
+.sort-dir {
+  font-style: normal;
+  font-size: 13px;
+  color: var(--muted);
+}

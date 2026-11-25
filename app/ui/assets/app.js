@@ -245,6 +245,8 @@
 
   /* ---------------- 状态 ---------------- */
   let ultraOpen = false;      // 应用内超清层是否打开（提前声明，供各函数安全引用）
+  let viewerHistory = false;  // 大图是否已压入历史条目（用于拦截系统返回键）
+  let ignorePop = 0;          // 主动 back() 时忽略随之而来的 popstate
   const state = {
     view: 'photo',
     feeds: {
@@ -671,6 +673,52 @@
     requestAnimationFrame(() => { bar.scrollLeft = bar.scrollWidth; });
   }
 
+  /* ---------------- 文件夹排序 ---------------- */
+  const SORT_STORE = 'pw-folder-sort';
+  const SORT_LABEL = { name: '文件名', size: '大小', mtime: '修改时间' };
+  const sortState = (() => {
+    try {
+      const o = JSON.parse(localStorage.getItem(SORT_STORE) || '{}');
+      if (o && ['name', 'size', 'mtime'].indexOf(o.key) >= 0) {
+        return { key: o.key, desc: !!o.desc };
+      }
+    } catch (e) { /* 忽略损坏的本地存储 */ }
+    return { key: 'name', desc: false };
+  })();
+
+  function saveSort() {
+    try { localStorage.setItem(SORT_STORE, JSON.stringify(sortState)); } catch (e) {}
+  }
+
+  /** 名称比较：中文按拼音、数字按数值（IMG_2 排在 IMG_10 前面） */
+  function byName(a, b) {
+    return a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+  }
+
+  function folderComparator(key, desc) {
+    return (a, b) => {
+      let r = 0;
+      if (key === 'size') {
+        // 文件夹没有字节数，用内含项目数量代替，保证仍可比较
+        const av = a.size != null ? a.size : (a.count || 0);
+        const bv = b.size != null ? b.size : (b.count || 0);
+        r = av - bv;
+      } else if (key === 'mtime') {
+        r = (a.mtime || 0) - (b.mtime || 0);
+      }
+      if (r === 0) r = byName(a, b);   // 同值（或按名称）时用名称兜底，保证顺序稳定
+      return desc ? -r : r;
+    };
+  }
+
+  function applyFolderSort(data) {
+    if (!data) return data;
+    const cmp = folderComparator(sortState.key, sortState.desc);
+    if (Array.isArray(data.folders)) data.folders.sort(cmp);
+    if (Array.isArray(data.files)) data.files.sort(cmp);
+    return data;
+  }
+
   async function loadFolder(path, push, refresh) {
     const st = state.folder;
     // 每次加载递增序号：并发/快速连点时，只有最新一次的结果会落地，旧的直接丢弃
@@ -684,6 +732,7 @@
         8000, '打开文件夹超时');
       if (token !== st.seq) return;      // 已有更新的加载，放弃本次结果
       st.data = data;
+      applyFolderSort(data);             // 按当前排序设置整理子文件夹与文件
       if (push) {
         st.stack = st.stack.slice(0, st.index + 1);
         if (st.stack[st.index] !== st.path) {
@@ -749,6 +798,62 @@
     $('#empty-folder').hidden = !!(data.folders && data.folders.length) || !!files.length;
     if (files.length) appendCards('folder', files, 0, true);
   }
+
+  /* 排序菜单：切换后本地重排，无需重新请求 */
+  const sortPop = $('#sortPop');
+  const sortBtn = $('#folderSort');
+
+  function renderSortUI() {
+    $$('#sortPop .sort-item[data-sort]').forEach(b => {
+      b.classList.toggle('is-on', b.dataset.sort === sortState.key);
+    });
+    $('#sortDirLabel').textContent = sortState.desc ? '降序' : '升序';
+    $('#sortDirIcon').textContent = sortState.desc ? '↓' : '↑';
+    sortBtn.title = '排序方式：' + SORT_LABEL[sortState.key] + (sortState.desc ? ' 降序' : ' 升序');
+  }
+
+  function closeSortPop() {
+    sortPop.hidden = true;
+    sortBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function resortCurrentFolder() {
+    const d = state.folder.data;
+    if (!d) return;
+    applyFolderSort(d);
+    renderFolders(d);
+    renderFolderFiles(d);
+  }
+
+  sortBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    const open = sortPop.hidden;
+    sortPop.hidden = !open;
+    sortBtn.setAttribute('aria-expanded', String(open));
+    if (open) renderSortUI();
+  });
+
+  sortPop.addEventListener('click', e => {
+    const opt = e.target.closest('[data-sort]');
+    if (opt) {
+      sortState.key = opt.dataset.sort;
+      saveSort(); renderSortUI(); resortCurrentFolder();
+      return;
+    }
+    if (e.target.closest('[data-sort-dir]')) {
+      sortState.desc = !sortState.desc;
+      saveSort(); renderSortUI(); resortCurrentFolder();
+    }
+  });
+
+  document.addEventListener('click', e => {
+    if (!sortPop.hidden && !e.target.closest('.sort-wrap')) closeSortPop();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !sortPop.hidden) { closeSortPop(); e.stopPropagation(); }
+  }, true);
+
+  renderSortUI();
 
   $('#navBack').addEventListener('click', () => {
     const st = state.folder;
@@ -1023,9 +1128,11 @@
     document.body.style.overflow = 'hidden';
     closeSheet(true);
     renderViewer();
+    pushViewerHistory();       // 给系统返回键留一层缓冲，避免直接退出应用
   }
 
-  function closeViewer() {
+  function closeViewer(fromPop) {
+    if (!state.viewer.open) return;
     state.viewer.open = false;
     if (typeof closeUltra === 'function') closeUltra();
     viewer.classList.remove('is-open');
@@ -1034,7 +1141,39 @@
     closeSheet(true);
     stopVideo();
     resetZoom(false);
+    if (fromPop === true) viewerHistory = false;   // 历史已被返回键消费
+    else dropViewerHistory();                      // 主动关闭：把缓冲的那条弹掉
   }
+
+  /* ---------------- 系统返回键（移动端） ----------------
+     打开大图时往历史里压一条记录，手机的系统返回键就不会直接退出应用，
+     而是触发 popstate，由下面的处理关闭当前层。 */
+
+  function pushViewerHistory() {
+    if (viewerHistory) return;
+    try { history.pushState({ pwViewer: 1 }, ''); viewerHistory = true; } catch (e) { /* 不支持则放弃 */ }
+  }
+
+  function dropViewerHistory() {
+    if (!viewerHistory) return;
+    viewerHistory = false;
+    ignorePop++;
+    try { history.back(); } catch (e) { ignorePop--; }
+  }
+
+  // 超清层、详情是大图之上的临时层，没有独立历史条目：
+  // 关掉它们后补压一条，保证返回键始终还有一层缓冲。
+  function rearmViewerHistory() {
+    if (!state.viewer.open) return;
+    try { history.pushState({ pwViewer: 1 }, ''); viewerHistory = true; } catch (e) {}
+  }
+
+  window.addEventListener('popstate', () => {
+    if (ignorePop > 0) { ignorePop--; return; }
+    if (ultraOpen) { closeUltra(); rearmViewerHistory(); return; }
+    if (state.viewer.open && state.viewer.sheet) { closeSheet(); rearmViewerHistory(); return; }
+    if (state.viewer.open) { closeViewer(true); return; }
+  });
 
   /* ---------------- 大图缩放（滚轮 / 捏合 / 双击 / 拖动） ---------------- */
   const zoom = { s: 1, x: 0, y: 0 };
@@ -1277,7 +1416,7 @@
 
   $('#vPrev').addEventListener('click', () => go(-1));
   $('#vNext').addEventListener('click', () => go(1));
-  $('#vClose').addEventListener('click', closeViewer);
+  $('#vClose').addEventListener('click', () => closeViewer());
   vStage.addEventListener('click', e => {
     if (e.target === vStage) closeViewer();
   });
@@ -1708,7 +1847,7 @@
     sheetToken++;
   }
   $('#vInfo').addEventListener('click', toggleSheet);
-  $('#sheetClose').addEventListener('click', closeSheet);
+  $('#sheetClose').addEventListener('click', () => closeSheet());
   // 下滑手势关闭详情
   let sheetY = null;
   sheet.addEventListener('touchstart', e => { sheetY = e.touches[0].clientY; }, { passive: true });
