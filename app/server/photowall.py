@@ -1855,6 +1855,27 @@ class Library:
                 pass
         return {"ok": True}
 
+    @staticmethod
+    def _perm_hint(path):
+        """返回 (属主, 权限) 便于在删除失败时说明原因。Windows 下 pwd 不可用，降级为 uid。"""
+        try:
+            import pwd
+        except ImportError:
+            pwd = None
+        target = path if os.path.exists(path) else os.path.dirname(path)
+        try:
+            st = os.stat(target)
+        except OSError:
+            return ("未知", "未知")
+        if pwd is not None:
+            try:
+                owner = pwd.getpwuid(st.st_uid).pw_name
+            except KeyError:
+                owner = str(st.st_uid)
+        else:
+            owner = str(st.st_uid)
+        return (owner, "%04o" % (st.st_mode & 0o7777))
+
     def delete(self, path):
         """永久删除文件或文件夹。不可恢复，调用方必须先做二次确认。"""
         path = os.path.realpath(path)
@@ -1872,10 +1893,26 @@ class Library:
                 raise ValueError("不能删除授权目录本身")
 
         # 先删文件，成功后再清理收藏映射，避免删除失败时状态不一致
-        if is_dir:
-            shutil.rmtree(path)
-        else:
-            os.remove(path)
+        try:
+            if is_dir:
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except PermissionError:
+            # 飞牛的共享目录常被设成 0005（属主与属组均无写权限，只有 other 可读），
+            # 此时应用只能读、不能删。裸的错误码对用户没有意义，这里转成可操作的提示。
+            owner, mode = self._perm_hint(path)
+            raise ValueError(
+                "权限不足：应用无权删除「%s」。该路径权限为 %s，属主 %s，"
+                "应用运行身份不在属主或可写组内。"
+                "可在 NAS 上以 root 执行修复：chgrp -R AppUsers <相册目录> && "
+                "chmod -R u+rwX,g+rwX <相册目录>"
+                % (os.path.basename(path), mode, owner)
+            )
+        except OSError as e:
+            if is_dir:
+                raise ValueError("删除失败：%s（文件夹内可能已有部分内容被删除）" % e)
+            raise ValueError("删除失败：%s" % e)
 
         # 若删的是收藏夹里的条目，把映射清理掉
         fav_copy = None

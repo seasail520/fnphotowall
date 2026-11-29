@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.3.18
+version               = 1.3.19
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -11,4 +11,4 @@ desktop_uidir         = ui
 desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 checkport             = false
-changelog             = v1.3.18：大图页顶部间距收紧，文件名与信息区贴到页面最上方，去掉与宿主 App 标题栏重复的 safe-area 留白。
+changelog             = v1.3.19：删除失败时给出可读原因（原为裸的 Errno 13）。飞牛共享目录中的文件常为 0005 权限，应用以包用户运行只能读不能删；新增 scripts/repair-permissions.sh 一键修复属组与权限，并在提示中给出具体命令。
