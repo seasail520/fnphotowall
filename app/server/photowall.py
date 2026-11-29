@@ -1855,103 +1855,8 @@ class Library:
                 pass
         return {"ok": True}
 
-    # ---------- 回收站 ----------
-    @staticmethod
-    def _volume_root(path):
-        """取卷根，例如 /vol1/Photos/a.jpg → /vol1。"""
-        parts = os.path.abspath(path).split(os.sep)
-        if len(parts) >= 2 and parts[1].startswith("vol"):
-            return os.sep + parts[1]
-        return os.path.dirname(os.path.abspath(path))
-
-    def _recycle_setting(self):
-        """用户在设置里手动指定的回收站目录（留空则自动探测）。"""
-        try:
-            data = load_settings(os.path.join(self.data_dir, "settings.json"))
-            return str((data or {}).get("recycle_dir") or "").strip()
-        except Exception:
-            return ""
-
-    def _detect_recycle(self, path=None):
-        """定位飞牛回收站目录。
-
-        优先用设置里手动指定的路径；否则从文件所在目录逐级向上查找
-        #recycle / .@recycle 等常见隐藏目录，越靠近文件的优先。
-        """
-        cfg = self._recycle_setting()
-        if cfg:
-            cfg = os.path.abspath(cfg)
-            if os.path.isdir(cfg) and os.access(cfg, os.W_OK):
-                return cfg
-
-        if not path:
-            return None
-        path = os.path.abspath(path)
-        cur = path if os.path.isdir(path) else os.path.dirname(path)
-        names = ("#recycle", ".@recycle", ".recycle", "@recycle")
-        for _ in range(8):
-            cands = [os.path.join(cur, n) for n in names]
-            # 飞牛 fnOS 的回收站：<共享目录>/.@#local/trash
-            cands.append(os.path.join(cur, ".@#local", "trash"))
-            for cand in cands:
-                if os.path.isdir(cand) and os.access(cand, os.W_OK):
-                    return cand
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                break
-            cur = parent
-        return None
-
-    def recycle_info(self):
-        """给设置面板用的回收站状态。"""
-        cfg = self._recycle_setting()
-        detected = None
-        for r in self.all_roots():
-            detected = self._detect_recycle(r)
-            if detected:
-                break
-        return {
-            "configured": cfg,
-            "detected": detected or "",
-            "usable": bool(cfg and os.path.isdir(os.path.abspath(cfg))) or bool(detected),
-        }
-
-    @staticmethod
-    def _recycle_base(rec):
-        """回收站目录对应的「相对路径基准」。
-
-        飞牛的回收站是 <共享目录>/.@#local/trash，基准要落到共享目录本身，
-        否则 relpath 会算出 ../../Photos 这种越界路径。
-        """
-        parent = os.path.dirname(rec)
-        if os.path.basename(parent).startswith(".@#"):
-            return os.path.dirname(parent)
-        return parent
-
-    def _to_recycle(self, path):
-        """把文件/目录移进回收站，保持相对路径结构。找不到回收站返回 None。"""
-        rec = self._detect_recycle(path)
-        if not rec:
-            return None
-        # 以回收站的归属目录为基准还原相对路径：
-        #   /vol1/#recycle              + /vol1/Photos/a.jpg        → /vol1/#recycle/Photos/a.jpg
-        #   /vol2/1000/.@#local/trash   + /vol2/1000/Photos/a.jpg   → /vol2/1000/.@#local/trash/Photos/a.jpg
-        base = self._recycle_base(rec)
-        try:
-            rel = os.path.relpath(path, base)
-        except ValueError:
-            rel = os.path.basename(path)
-        if rel.startswith(".."):
-            rel = os.path.basename(path)   # 基准不对时退化为只保留文件名，绝不写到回收站之外
-        dst = os.path.join(rec, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        if os.path.exists(dst):
-            stem, ext = os.path.splitext(dst)
-            dst = "%s.%s%s" % (stem, time.strftime("%Y%m%d-%H%M%S"), ext)
-        shutil.move(path, dst)
-        return dst
-
     def delete(self, path):
+        """永久删除文件或文件夹。不可恢复，调用方必须先做二次确认。"""
         path = os.path.realpath(path)
         if not self.is_allowed(path):
             raise ValueError("文件不在允许访问的范围内")
@@ -1962,14 +1867,17 @@ class Library:
             raise ValueError("只允许删除照片或视频文件")
         if is_dir and (within(path, self.fav_dir) or normcase(path) == normcase(self.fav_dir)):
             raise ValueError("不能删除收藏夹目录")
+        for r in self.all_roots():
+            if normcase(path) == normcase(os.path.realpath(r)):
+                raise ValueError("不能删除授权目录本身")
 
-        # 先移进回收站；这一步失败就整体放弃，避免收藏映射被提前清掉造成状态不一致
-        recycled = self._to_recycle(path)
-        if recycled is None:
-            # 安全优先：找不到回收站时宁可不删，也不做无法恢复的物理删除
-            raise ValueError("未找到回收站目录，已取消删除（避免数据无法恢复）")
+        # 先删文件，成功后再清理收藏映射，避免删除失败时状态不一致
+        if is_dir:
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
 
-        # 若是收藏夹里的条目，把映射清理掉
+        # 若删的是收藏夹里的条目，把映射清理掉
         fav_copy = None
         if not is_dir:
             with self.guard:
@@ -2002,7 +1910,7 @@ class Library:
                 self._refresh_async(r)
             except Exception:
                 pass
-        return {"ok": True, "path": path, "recycled": recycled}
+        return {"ok": True, "path": path}
 
     def delete_many(self, paths):
         """批量删除（文件或文件夹）。逐项返回结果，单项失败不影响其他项。"""
@@ -2010,7 +1918,7 @@ class Library:
         for p in paths:
             try:
                 r = self.delete(p)
-                results.append({"path": p, "ok": True, "recycled": r.get("recycled")})
+                results.append({"path": p, "ok": True})
             except Exception as e:
                 results.append({"path": p, "ok": False, "error": str(e)})
         return {"ok": True, "results": results}
@@ -2180,7 +2088,6 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": load_settings(self.settings_file),
                 "cache": self.thumbs.stats(),
                 "cacheDirs": self._cache_dirs(),
-                "recycle": lib.recycle_info(),
             })
 
         if path == "/api/roots":
@@ -2272,18 +2179,6 @@ class Handler(BaseHTTPRequestHandler):
         # 设置项不针对具体文件，先处理
         if path == "/api/settings":
             data = load_settings(self.settings_file)
-
-            if "recycle_dir" in payload:
-                target = str(payload.get("recycle_dir") or "").strip()
-                if target:
-                    target = os.path.abspath(target)
-                    if not os.path.isdir(target):
-                        return self._fail(400, "回收站目录不存在：" + target)
-                    if not os.access(target, os.W_OK):
-                        return self._fail(400, "回收站目录没有写入权限")
-                data["recycle_dir"] = target
-                save_settings(self.settings_file, data)
-                return self._json({"ok": True, "settings": data, "recycle": lib.recycle_info()})
 
             if "cache_dir" in payload:
                 target = payload.get("cache_dir") or ""

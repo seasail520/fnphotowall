@@ -371,44 +371,11 @@
     }
   }
 
-  function renderRecycle(r) {
-    if (!r) return;
-    const using = r.configured || r.detected || '';
-    const tag = document.querySelector('#recycleNow');
-    tag.textContent = r.configured ? '手动指定' : (r.detected ? '自动探测' : '未找到');
-    tag.style.color = using ? 'var(--mint)' : 'var(--danger)';
-    const input = document.querySelector('#recycleInput');
-    if (input && document.activeElement !== input) input.value = r.configured || '';
-    if (input) input.placeholder = r.detected ? '自动探测到：' + r.detected : '/vol1/#recycle';
-  }
-
-  async function saveRecycleDir() {
-    const input = document.querySelector('#recycleInput');
-    const btn = document.querySelector('#recycleSave');
-    const value = (input.value || '').trim();
-    btn.disabled = true;
-    try {
-      const r = await post('/api/settings', { recycle_dir: value });
-      renderRecycle(r.recycle);
-      toast(value ? '回收站路径已保存' : '已改为自动探测');
-    } catch (e) {
-      toast('保存失败：' + e.message, true);
-    } finally {
-      btn.disabled = false;
-    }
-  }
-
-  document.querySelector('#recycleSave').addEventListener('click', saveRecycleDir);
-  document.querySelector('#recycleInput').addEventListener('keydown', e => {
-    if (e.key === 'Enter') saveRecycleDir();
-  });
-
   async function refreshSettings() {
     try {
       const d = await api('/api/settings');
       renderCacheInfo(d.cache);
       renderCacheDirs(d.cacheDirs);
-      renderRecycle(d.recycle);
     } catch (e) {
       $('#cacheUsed').textContent = '读取失败';
     }
@@ -656,10 +623,10 @@
     const items = Array.from(sel.items.values());
     if (!items.length) return;
     const dirs = items.filter(i => i.isDir).length;
-    const ok = await confirmBox('删除所选项目',
-      '<b>' + items.length + '</b> 项将被删除' +
-      (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其内容）' : '') +
-      '，可在飞牛回收站中恢复。', '删除');
+    const ok = await confirmBox('永久删除',
+      '<b>' + items.length + '</b> 项将被<b style="color:var(--danger)">永久删除</b>' +
+      (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其全部内容）' : '') +
+      '。<br>文件将从磁盘直接移除，不进入回收站，删除后无法恢复。', '永久删除');
     if (!ok) return;
 
     const btn = $('#selDelete');
@@ -1856,7 +1823,7 @@
     if (!item) return;
     const ok = await confirmBox(
       '删除这个文件？',
-      '<b>' + escapeHtml(item.name) + '</b><br>文件将从磁盘上永久删除，回收站里也找不回来。',
+      '<b>' + escapeHtml(item.name) + '</b><br>文件将从磁盘直接移除，不进入回收站，删除后无法恢复。',
       '永久删除'
     );
     if (!ok) return;
