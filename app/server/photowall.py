@@ -1890,8 +1890,10 @@ class Library:
         cur = path if os.path.isdir(path) else os.path.dirname(path)
         names = ("#recycle", ".@recycle", ".recycle", "@recycle")
         for _ in range(8):
-            for n in names:
-                cand = os.path.join(cur, n)
+            cands = [os.path.join(cur, n) for n in names]
+            # 飞牛 fnOS 的回收站：<共享目录>/.@#local/trash
+            cands.append(os.path.join(cur, ".@#local", "trash"))
+            for cand in cands:
                 if os.path.isdir(cand) and os.access(cand, os.W_OK):
                     return cand
             parent = os.path.dirname(cur)
@@ -1914,18 +1916,33 @@ class Library:
             "usable": bool(cfg and os.path.isdir(os.path.abspath(cfg))) or bool(detected),
         }
 
+    @staticmethod
+    def _recycle_base(rec):
+        """回收站目录对应的「相对路径基准」。
+
+        飞牛的回收站是 <共享目录>/.@#local/trash，基准要落到共享目录本身，
+        否则 relpath 会算出 ../../Photos 这种越界路径。
+        """
+        parent = os.path.dirname(rec)
+        if os.path.basename(parent).startswith(".@#"):
+            return os.path.dirname(parent)
+        return parent
+
     def _to_recycle(self, path):
         """把文件/目录移进回收站，保持相对路径结构。找不到回收站返回 None。"""
         rec = self._detect_recycle(path)
         if not rec:
             return None
-        # 以回收站所在目录为基准还原相对路径，例如：
-        # /vol1/#recycle + /vol1/Photos/a.jpg → /vol1/#recycle/Photos/a.jpg
-        base = os.path.dirname(rec)
+        # 以回收站的归属目录为基准还原相对路径：
+        #   /vol1/#recycle              + /vol1/Photos/a.jpg        → /vol1/#recycle/Photos/a.jpg
+        #   /vol2/1000/.@#local/trash   + /vol2/1000/Photos/a.jpg   → /vol2/1000/.@#local/trash/Photos/a.jpg
+        base = self._recycle_base(rec)
         try:
             rel = os.path.relpath(path, base)
         except ValueError:
             rel = os.path.basename(path)
+        if rel.startswith(".."):
+            rel = os.path.basename(path)   # 基准不对时退化为只保留文件名，绝不写到回收站之外
         dst = os.path.join(rec, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if os.path.exists(dst):
