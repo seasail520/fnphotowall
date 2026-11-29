@@ -10,7 +10,7 @@
 ![后端](https://img.shields.io/badge/后端-Python%203%20标准库-5fe3c4)
 ![入口](https://img.shields.io/badge/入口-统一网关%20Unix%20Socket%2Fapp%2Ffnphotowall-orange)
 ![平台](https://img.shields.io/badge/平台-fnOS-5fe3c4)
-![版本](https://img.shields.io/badge/版本-v1.3.17-7e9bff)
+![版本](https://img.shields.io/badge/版本-v1.3.18-7e9bff)
 ![License](https://img.shields.io/badge/License-MIT-5fe3c4)
 
 ---
@@ -120,6 +120,7 @@
 
 | 版本 | 主要更新 |
 | --- | --- |
+| **v1.3.18** | 大图页顶部间距收紧：去掉与宿主 App 标题栏重复的 safe-area 留白，文件名与信息区贴至页面最上方 |
 | **v1.3.17** | 删除改为**永久删除**：确认弹窗明确标注不可恢复，确认后直接从磁盘移除，文件与文件夹均支持；因飞牛回收站目录仅 root 可写、应用无权限写入，取消回收站方案与相关设置项 |
 | **v1.3.16** | 适配飞牛实际回收站 `<共享目录>/.@#local/trash` 并加入自动探测；修正相对路径基准（此前会按共享目录结构算出 `../../` 越界路径）；移动失败时退化为只保留文件名，确保不会写到回收站之外 |
 | **v1.3.15** | 设置面板新增「回收站」路径配置：自动探测不到时可手动指定，状态标签实时显示「自动探测 / 手动指定 / 未找到」 |

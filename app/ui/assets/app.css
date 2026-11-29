@@ -514,7 +514,8 @@ img, video { display: block; max-width: 100%; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: calc(12px + env(safe-area-inset-top, 0px)) clamp(14px, 3vw, 26px) 8px;
+  /* 顶部不再叠加 safe-area：宿主 App 的标题栏已处理状态栏，再留一次会有明显空白 */
+  padding: 4px clamp(14px, 3vw, 26px) 8px;
 }
 .viewer-title {
   min-width: 0;
