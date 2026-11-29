@@ -371,11 +371,44 @@
     }
   }
 
+  function renderRecycle(r) {
+    if (!r) return;
+    const using = r.configured || r.detected || '';
+    const tag = document.querySelector('#recycleNow');
+    tag.textContent = r.configured ? '手动指定' : (r.detected ? '自动探测' : '未找到');
+    tag.style.color = using ? 'var(--mint)' : 'var(--danger)';
+    const input = document.querySelector('#recycleInput');
+    if (input && document.activeElement !== input) input.value = r.configured || '';
+    if (input) input.placeholder = r.detected ? '自动探测到：' + r.detected : '/vol1/#recycle';
+  }
+
+  async function saveRecycleDir() {
+    const input = document.querySelector('#recycleInput');
+    const btn = document.querySelector('#recycleSave');
+    const value = (input.value || '').trim();
+    btn.disabled = true;
+    try {
+      const r = await post('/api/settings', { recycle_dir: value });
+      renderRecycle(r.recycle);
+      toast(value ? '回收站路径已保存' : '已改为自动探测');
+    } catch (e) {
+      toast('保存失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  document.querySelector('#recycleSave').addEventListener('click', saveRecycleDir);
+  document.querySelector('#recycleInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') saveRecycleDir();
+  });
+
   async function refreshSettings() {
     try {
       const d = await api('/api/settings');
       renderCacheInfo(d.cache);
       renderCacheDirs(d.cacheDirs);
+      renderRecycle(d.recycle);
     } catch (e) {
       $('#cacheUsed').textContent = '读取失败';
     }

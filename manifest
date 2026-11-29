@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.3.14
+version               = 1.3.15
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -11,4 +11,4 @@ desktop_uidir         = ui
 desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 checkport             = false
-changelog             = v1.3.14：新增长按多选，可批量删除文件与文件夹（移入飞牛回收站并保留原目录结构）；修复手机端横屏视频被底部工具栏遮挡的问题；删除改为安全策略——探测不到回收站时拒绝删除，避免数据无法恢复。
+changelog             = v1.3.15：设置面板新增「回收站」路径配置，可手动指定删除文件的目标目录；自动探测不到回收站时会提示，避免删除功能不可用。

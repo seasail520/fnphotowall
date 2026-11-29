@@ -1864,13 +1864,28 @@ class Library:
             return os.sep + parts[1]
         return os.path.dirname(os.path.abspath(path))
 
-    def _detect_recycle(self, path):
+    def _recycle_setting(self):
+        """用户在设置里手动指定的回收站目录（留空则自动探测）。"""
+        try:
+            data = load_settings(os.path.join(self.data_dir, "settings.json"))
+            return str((data or {}).get("recycle_dir") or "").strip()
+        except Exception:
+            return ""
+
+    def _detect_recycle(self, path=None):
         """定位飞牛回收站目录。
 
-        飞牛把回收站放在卷根下的隐藏目录（#recycle / .@recycle 等），
-        部分版本改为每个共享文件夹独立一份。从文件所在目录逐级向上查找，
-        越靠近文件的优先；上溯用层数封顶，避免走到无关的上级目录。
+        优先用设置里手动指定的路径；否则从文件所在目录逐级向上查找
+        #recycle / .@recycle 等常见隐藏目录，越靠近文件的优先。
         """
+        cfg = self._recycle_setting()
+        if cfg:
+            cfg = os.path.abspath(cfg)
+            if os.path.isdir(cfg) and os.access(cfg, os.W_OK):
+                return cfg
+
+        if not path:
+            return None
         path = os.path.abspath(path)
         cur = path if os.path.isdir(path) else os.path.dirname(path)
         names = ("#recycle", ".@recycle", ".recycle", "@recycle")
@@ -1884,6 +1899,20 @@ class Library:
                 break
             cur = parent
         return None
+
+    def recycle_info(self):
+        """给设置面板用的回收站状态。"""
+        cfg = self._recycle_setting()
+        detected = None
+        for r in self.all_roots():
+            detected = self._detect_recycle(r)
+            if detected:
+                break
+        return {
+            "configured": cfg,
+            "detected": detected or "",
+            "usable": bool(cfg and os.path.isdir(os.path.abspath(cfg))) or bool(detected),
+        }
 
     def _to_recycle(self, path):
         """把文件/目录移进回收站，保持相对路径结构。找不到回收站返回 None。"""
@@ -2134,6 +2163,7 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": load_settings(self.settings_file),
                 "cache": self.thumbs.stats(),
                 "cacheDirs": self._cache_dirs(),
+                "recycle": lib.recycle_info(),
             })
 
         if path == "/api/roots":
@@ -2225,6 +2255,18 @@ class Handler(BaseHTTPRequestHandler):
         # 设置项不针对具体文件，先处理
         if path == "/api/settings":
             data = load_settings(self.settings_file)
+
+            if "recycle_dir" in payload:
+                target = str(payload.get("recycle_dir") or "").strip()
+                if target:
+                    target = os.path.abspath(target)
+                    if not os.path.isdir(target):
+                        return self._fail(400, "回收站目录不存在：" + target)
+                    if not os.access(target, os.W_OK):
+                        return self._fail(400, "回收站目录没有写入权限")
+                data["recycle_dir"] = target
+                save_settings(self.settings_file, data)
+                return self._json({"ok": True, "settings": data, "recycle": lib.recycle_info()})
 
             if "cache_dir" in payload:
                 target = payload.get("cache_dir") or ""
