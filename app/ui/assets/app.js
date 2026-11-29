@@ -68,10 +68,23 @@
 
   const modalEl = $('#modal');
   let modalResolve = null;
-  function confirmBox(title, html, okText) {
+  const ICON_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M12 9v5"/><circle cx="12" cy="17" r=".7" fill="currentColor"/>' +
+    '<path d="M10.3 3.9 2.6 17.2A2 2 0 0 0 4.3 20h15.4a2 2 0 0 0 1.7-2.8L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>';
+  const ICON_MOVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M4 7.5h16"/><path d="M9.5 7.5V5.2h5v2.3"/><path d="M6.4 7.5 7.3 20h9.4l.9-12.5"/>' +
+    '<path d="M10.5 11v5.5"/><path d="M13.5 11v5.5"/></svg>';
+
+  // tone: 'danger' 危险操作（默认，红色）| 'move' 可撤销的移动（蓝色）
+  function confirmBox(title, html, okText, tone) {
+    const move = tone === 'move';
     $('#modalTitle').textContent = title;
     $('#modalText').innerHTML = html;
-    $('#modalOk').textContent = okText || '确认';
+    const ok = $('#modalOk');
+    ok.textContent = okText || '确认';
+    ok.className = 'btn ' + (move ? 'primary' : 'danger');
+    $('#modalIcon').innerHTML = move ? ICON_MOVE : ICON_WARN;
+    modalEl.classList.toggle('is-move', move);
     modalEl.classList.add('is-open');
     modalEl.setAttribute('aria-hidden', 'false');
     return new Promise(resolve => { modalResolve = resolve; });
@@ -619,14 +632,27 @@
     };
   }
 
+  // 删文件夹时前端只知道删了 1 个条目，内部照片数得问服务端要
+  async function refreshCounts() {
+    for (const k of ['photo', 'video']) {
+      const f = state.feeds[k];
+      try {
+        const d = await api('/api/media?kind=' + f.kind + '&seed=' + (f.seed || 0) + '&offset=0&limit=1');
+        f.total = d.total;
+      } catch (e) { /* 计数不准不影响使用，忽略 */ }
+    }
+    updateSubtitle();
+  }
+
   async function deleteSelected() {
     const items = Array.from(sel.items.values());
     if (!items.length) return;
     const dirs = items.filter(i => i.isDir).length;
-    const ok = await confirmBox('永久删除',
-      '<b>' + items.length + '</b> 项将被<b style="color:var(--danger)">永久删除</b>' +
+    const ok = await confirmBox('移入暂存区',
+      '<b>' + items.length + '</b> 项将被移入<b>暂存区</b>' +
       (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其全部内容）' : '') +
-      '。<br>文件将从磁盘直接移除，不进入回收站，删除后无法恢复。', '永久删除');
+      '。<br>文件只是换了位置，不会立刻从磁盘删除。可在共享目录的「回收站」文件夹中手动清理。',
+      '移入暂存区', 'move');
     if (!ok) return;
 
     const btn = $('#selDelete');
@@ -636,24 +662,19 @@
       const results = r.results || [];
       const failed = results.filter(x => !x.ok);
       exitSelect();
-      await reloadAfterDelete();
+      // 瀑布流只做本地移除：重载会重新随机排序，且容易撞上后台索引刷新的中间态
+      items.forEach(it => removeItemEverywhere(it.path));
+      if (items.some(it => it.isDir)) await refreshCounts();
+      if (state.view === 'folder') await loadFolder(state.folder.path, false);
       if (failed.length) {
-        toast('已删除 ' + (items.length - failed.length) + ' 项，' + failed.length + ' 项失败：' + failed[0].error, true);
+        toast('已移入暂存区 ' + (items.length - failed.length) + ' 项，' + failed.length + ' 项失败：' + failed[0].error, true);
       } else {
-        toast('已删除 ' + items.length + ' 项');
+        toast('已移入暂存区 ' + items.length + ' 项');
       }
     } catch (e) {
-      toast('删除失败：' + e.message, true);
+      toast('移动失败：' + e.message, true);
     } finally {
       btn.disabled = false;
-    }
-  }
-
-  async function reloadAfterDelete() {
-    if (state.view === 'folder') {
-      await loadFolder(state.folder.path, false);
-    } else {
-      await loadFeed(state.view, true);
     }
   }
 
@@ -1822,9 +1843,9 @@
     const item = state.viewer.items[state.viewer.index];
     if (!item) return;
     const ok = await confirmBox(
-      '删除这个文件？',
-      '<b>' + escapeHtml(item.name) + '</b><br>文件将从磁盘直接移除，不进入回收站，删除后无法恢复。',
-      '永久删除'
+      '移入暂存区',
+      '<b>' + escapeHtml(item.name) + '</b><br>文件将移动到共享目录的「回收站」文件夹，稍后可手动清理。',
+      '移入暂存区', 'move'
     );
     if (!ok) return;
     const btn = $('#vDel');
@@ -1832,7 +1853,7 @@
     try {
       await post('/api/delete', { path: item.path, confirm: true });
       removeItemEverywhere(item.path);
-      toast('已删除');
+      toast('已移入暂存区');
 
       const v = state.viewer;
       if (!v.items.length) { closeViewer(); }
@@ -1842,7 +1863,7 @@
       }
       if (state.view === 'folder') loadFolder(state.folder.path, false);
     } catch (e) {
-      toast('删除失败：' + e.message, true);
+      toast('移动失败：' + e.message, true);
     } finally {
       btn.classList.remove('is-busy');
     }

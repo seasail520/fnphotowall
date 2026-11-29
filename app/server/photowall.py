@@ -1031,7 +1031,7 @@ class Preloader:
 # --------------------------------------------------------------------------
 
 class Library:
-    def __init__(self, media_roots, fav_dir, data_dir):
+    def __init__(self, media_roots, fav_dir, data_dir, trash_dir=None):
         self.media_roots = [os.path.abspath(p) for p in media_roots if os.path.isdir(p)]
         self.fav_dir = os.path.abspath(fav_dir)
         self.thumbs = None      # main() 里注入，用于列表返回时预热缩略图
@@ -1053,6 +1053,20 @@ class Library:
             os.makedirs(self.fav_dir, exist_ok=True)
         self._load_fav()
         self._load_vmeta()
+
+        # 暂存区：删除不落盘销毁，而是移动到此处，由用户在文件管理器里手动清理。
+        # 默认放在应用共享目录（文件管理器可见），不可写时退回运行数据目录。
+        self.trash_dir = os.path.abspath(trash_dir) if trash_dir else os.path.join(data_dir, "回收站")
+        try:
+            os.makedirs(self.trash_dir, exist_ok=True)
+            probe = os.path.join(self.trash_dir, ".write-probe")
+            with open(probe, "w"):
+                pass
+            os.remove(probe)
+        except OSError as e:
+            log("trash dir not writable (%s), fallback to data dir: %s" % (self.trash_dir, e))
+            self.trash_dir = os.path.join(data_dir, "回收站")
+            os.makedirs(self.trash_dir, exist_ok=True)
 
     # ---------- 收藏记录 ----------
     def _fav_file(self):
@@ -1876,8 +1890,81 @@ class Library:
             owner = str(st.st_uid)
         return (owner, "%04o" % (st.st_mode & 0o7777))
 
+    def _trash_target(self, path):
+        """算出暂存区内的落点。保留它在所属相册目录下的相对路径，便于辨认来源。"""
+        root = None
+        best = -1
+        for r in self.all_roots():
+            if within(path, r) and len(r) > best:
+                root, best = r, len(r)
+        if root is None:
+            raise ValueError("无法确定该文件所属的相册目录")
+
+        base = os.path.basename(os.path.normpath(root)) or "相册"
+        dst = os.path.join(self.trash_dir, base, os.path.relpath(path, root))
+
+        if os.path.exists(dst):
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            if os.path.isdir(dst):
+                dst = "%s.%s" % (dst, stamp)
+            else:
+                stem, ext = os.path.splitext(dst)
+                dst = "%s.%s%s" % (stem, stamp, ext)
+            # 同一秒内重复删除同名项时再加序号
+            n = 1
+            first = dst
+            while os.path.exists(dst):
+                if os.path.isdir(first):
+                    dst = "%s-%d" % (first, n)
+                else:
+                    stem, ext = os.path.splitext(first)
+                    dst = "%s-%d%s" % (stem, n, ext)
+                n += 1
+        return dst
+
+    def _move_to_trash(self, path):
+        """把文件或文件夹移动到暂存区，返回落点路径。"""
+        dst = self._trash_target(path)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+        except OSError as e:
+            raise ValueError("无法创建暂存目录 %s：%s" % (os.path.dirname(dst), e))
+        try:
+            shutil.move(path, dst)
+        except PermissionError:
+            owner, mode = self._perm_hint(path)
+            raise ValueError(
+                "权限不足：无法移动「%s」。该路径权限为 %s，属主 %s，"
+                "应用既不能就地改名，也无法读取全部内容。"
+                "可在 NAS 上以 root 执行修复：chgrp -R AppUsers <相册目录> && "
+                "chmod -R u+rwX,g+rwX <相册目录>"
+                % (os.path.basename(path), mode, owner)
+            )
+        except OSError as e:
+            if os.path.exists(dst):
+                raise ValueError(
+                    "「%s」已复制到暂存区，但原位置未能删除（%s）。"
+                    "请在文件管理器中手动清理原目录。" % (os.path.basename(path), e)
+                )
+            raise ValueError("移动到暂存区失败：%s" % e)
+        return dst
+
+    def _drop_from_index(self, path):
+        """删除后立即从内存索引里移除，避免后台重扫完成前接口返回中间态（比如整屏变空）。"""
+        with self.guard:
+            for ent in self.index.values():
+                items = ent.get("items")
+                if not items:
+                    continue
+                kept = [it for it in items
+                        if not (it.get("path") == path or within(it.get("path", ""), path))]
+                if len(kept) != len(items):
+                    ent["items"] = kept
+                    ent["_sorted"] = {}     # 排序缓存作废
+                    ent["ts"] = time.time()
+
     def delete(self, path):
-        """永久删除文件或文件夹。不可恢复，调用方必须先做二次确认。"""
+        """把文件或文件夹移入暂存区。数据仍在磁盘上，由用户手动清理。"""
         path = os.path.realpath(path)
         if not self.is_allowed(path):
             raise ValueError("文件不在允许访问的范围内")
@@ -1892,27 +1979,8 @@ class Library:
             if normcase(path) == normcase(os.path.realpath(r)):
                 raise ValueError("不能删除授权目录本身")
 
-        # 先删文件，成功后再清理收藏映射，避免删除失败时状态不一致
-        try:
-            if is_dir:
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
-        except PermissionError:
-            # 飞牛的共享目录常被设成 0005（属主与属组均无写权限，只有 other 可读），
-            # 此时应用只能读、不能删。裸的错误码对用户没有意义，这里转成可操作的提示。
-            owner, mode = self._perm_hint(path)
-            raise ValueError(
-                "权限不足：应用无权删除「%s」。该路径权限为 %s，属主 %s，"
-                "应用运行身份不在属主或可写组内。"
-                "可在 NAS 上以 root 执行修复：chgrp -R AppUsers <相册目录> && "
-                "chmod -R u+rwX,g+rwX <相册目录>"
-                % (os.path.basename(path), mode, owner)
-            )
-        except OSError as e:
-            if is_dir:
-                raise ValueError("删除失败：%s（文件夹内可能已有部分内容被删除）" % e)
-            raise ValueError("删除失败：%s" % e)
+        # 移到暂存区，不动磁盘上的内容
+        dst = self._move_to_trash(path)
 
         # 若删的是收藏夹里的条目，把映射清理掉
         fav_copy = None
@@ -1930,7 +1998,7 @@ class Library:
                         self._save_fav()
                         fav_copy = fav_of
 
-        # 原始文件被删掉后，收藏夹里的硬链接/副本一并清理，避免留下孤儿文件
+        # 源文件移走后，收藏夹里的硬链接/副本一并清理，避免收藏里留下已“删除”的条目
         if fav_copy and fav_copy != path and within(fav_copy, self.fav_dir):
             try:
                 if os.path.exists(fav_copy):
@@ -1941,21 +2009,22 @@ class Library:
         with self.guard:
             self.dims.pop(path, None)
             self.vmeta.pop(path, None)
+        self._drop_from_index(path)          # 立即生效，前端重载不会看到中间态
         # 索引交给后台刷新，避免删除后马上全盘重扫
         for r in self.all_roots():
             try:
                 self._refresh_async(r)
             except Exception:
                 pass
-        return {"ok": True, "path": path}
+        return {"ok": True, "path": path, "trash": dst}
 
     def delete_many(self, paths):
-        """批量删除（文件或文件夹）。逐项返回结果，单项失败不影响其他项。"""
+        """批量移入暂存区（文件或文件夹）。逐项返回结果，单项失败不影响其他项。"""
         results = []
         for p in paths:
             try:
                 r = self.delete(p)
-                results.append({"path": p, "ok": True})
+                results.append({"path": p, "ok": True, "trash": r.get("trash")})
             except Exception as e:
                 results.append({"path": p, "ok": False, "error": str(e)})
         return {"ok": True, "results": results}
@@ -2627,6 +2696,15 @@ def gather_fav_dir(args):
     return os.path.join(args.data, "favorites")
 
 
+def gather_trash_dir(args):
+    """暂存区默认放在应用共享目录下，文件管理器里可以直接看到并手动清理。"""
+    if getattr(args, "trash", None):
+        return os.path.abspath(args.trash)
+    for p in split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS")):
+        return os.path.join(p, "回收站")
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description="fnPhotowall backend")
     ap.add_argument("--socket", help="Unix Socket 路径（统一网关）")
@@ -2638,6 +2716,7 @@ def main():
     ap.add_argument("--log", default="", help="日志文件")
     ap.add_argument("--root", action="append", help="调试：指定相册根目录，可多次")
     ap.add_argument("--fav", help="收藏夹目录")
+    ap.add_argument("--trash", help="暂存区目录（删除时移动到这里）")
     ap.add_argument("--appname", default="fnphotowall")
     ap.add_argument("--prefix", default=None, help="网关前缀，默认 /app/<appname>")
     ap.add_argument("--thumb-gb", type=float, default=0,
@@ -2661,6 +2740,7 @@ def main():
     user_settings = load_settings(os.path.join(args.data, "settings.json"))
     roots = gather_roots(args, cfg)
     fav_dir = gather_fav_dir(args)
+    trash_dir = gather_trash_dir(args)
 
     try:
         thumb_gb = float(args.thumb_gb or user_settings.get("cache_limit_gb")
@@ -2683,9 +2763,10 @@ def main():
         (sys.version.split()[0], PIL_OK, bool(FFMPEG)))
     log("roots = %s" % roots)
     log("favorites = %s" % fav_dir)
+    log("trash = %s" % (trash_dir or "(data dir)"))
     log("env TRIM_DATA_ACCESSIBLE_PATHS = %r" % os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS"))
 
-    lib = Library(roots, fav_dir, args.data)
+    lib = Library(roots, fav_dir, args.data, trash_dir)
     default_thumb_dir = os.path.join(args.data, "thumbs")
     thumb_dir = default_thumb_dir
     saved_dir = user_settings.get("cache_dir")

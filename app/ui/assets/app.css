@@ -1594,3 +1594,10 @@ body.is-selecting .dock { opacity: 0; pointer-events: none; transform: translate
 }
 .card, .folder-tile { position: relative; }
 body.is-selecting .card, body.is-selecting .folder-tile { cursor: pointer; }
+
+/* 确认框：可撤销的移动用主色，避免与永久删除的警告红混淆 */
+.modal.is-move .modal-icon {
+  color: var(--accent);
+  background: rgba(126, 155, 255, .12);
+  border-color: rgba(126, 155, 255, .28);
+}
