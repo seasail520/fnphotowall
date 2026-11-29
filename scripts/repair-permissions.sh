@@ -3,7 +3,9 @@
 #
 # 背景：飞牛共享目录中的文件常被设为 0005（属主与属组均无写权限，仅 other 可读）。
 # 应用以包用户 fnphotowall 运行，不在属主位，只能读到 other 的 r-x，因此无法删除。
-# 本脚本把目录属组改为 AppUsers（fnphotowall 的主组），并授予组读写权限。
+# 实测：应用进程实际以 gid 977（fnphotowall 组）运行，并不带 AppUsers 附加组，
+# 因此属组必须设为 fnphotowall，设成 AppUsers 对应用无效。
+# 另注意：chgrp 会把组权限位清零，必须在之后补 chmod。
 #
 # 用法（在 NAS 上以 root 执行）：
 #   sudo sh repair-permissions.sh /vol2/1000/片
@@ -13,7 +15,7 @@
 set -e
 
 TARGET="$1"
-GROUP="AppUsers"
+GROUP="fnphotowall"
 
 if [ -z "$TARGET" ]; then
     echo "用法: $0 <相册目录>"

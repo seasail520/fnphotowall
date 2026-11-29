@@ -1936,8 +1936,8 @@ class Library:
             raise ValueError(
                 "权限不足：无法移动「%s」。该路径权限为 %s，属主 %s，"
                 "应用既不能就地改名，也无法读取全部内容。"
-                "可在 NAS 上以 root 执行修复：chgrp -R AppUsers <相册目录> && "
-                "chmod -R u+rwX,g+rwX <相册目录>"
+                "可在 NAS 上以 root 执行修复：chgrp -R fnphotowall <相册目录>；"
+                "再对目录 chmod 775、文件 chmod 664（chgrp 会清掉组权限位，必须补 chmod）"
                 % (os.path.basename(path), mode, owner)
             )
         except OSError as e:
