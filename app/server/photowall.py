@@ -1855,31 +1855,89 @@ class Library:
                 pass
         return {"ok": True}
 
+    # ---------- 回收站 ----------
+    @staticmethod
+    def _volume_root(path):
+        """取卷根，例如 /vol1/Photos/a.jpg → /vol1。"""
+        parts = os.path.abspath(path).split(os.sep)
+        if len(parts) >= 2 and parts[1].startswith("vol"):
+            return os.sep + parts[1]
+        return os.path.dirname(os.path.abspath(path))
+
+    def _detect_recycle(self, path):
+        """定位飞牛回收站目录。
+
+        飞牛把回收站放在卷根下的隐藏目录（#recycle / .@recycle 等），
+        部分版本改为每个共享文件夹独立一份。从文件所在目录逐级向上查找，
+        越靠近文件的优先；上溯用层数封顶，避免走到无关的上级目录。
+        """
+        path = os.path.abspath(path)
+        cur = path if os.path.isdir(path) else os.path.dirname(path)
+        names = ("#recycle", ".@recycle", ".recycle", "@recycle")
+        for _ in range(8):
+            for n in names:
+                cand = os.path.join(cur, n)
+                if os.path.isdir(cand) and os.access(cand, os.W_OK):
+                    return cand
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return None
+
+    def _to_recycle(self, path):
+        """把文件/目录移进回收站，保持相对路径结构。找不到回收站返回 None。"""
+        rec = self._detect_recycle(path)
+        if not rec:
+            return None
+        # 以回收站所在目录为基准还原相对路径，例如：
+        # /vol1/#recycle + /vol1/Photos/a.jpg → /vol1/#recycle/Photos/a.jpg
+        base = os.path.dirname(rec)
+        try:
+            rel = os.path.relpath(path, base)
+        except ValueError:
+            rel = os.path.basename(path)
+        dst = os.path.join(rec, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.exists(dst):
+            stem, ext = os.path.splitext(dst)
+            dst = "%s.%s%s" % (stem, time.strftime("%Y%m%d-%H%M%S"), ext)
+        shutil.move(path, dst)
+        return dst
+
     def delete(self, path):
         path = os.path.realpath(path)
         if not self.is_allowed(path):
             raise ValueError("文件不在允许访问的范围内")
-        if not os.path.isfile(path):
+        is_dir = os.path.isdir(path)
+        if not is_dir and not os.path.isfile(path):
             raise ValueError("文件不存在")
-        if not kind_of(os.path.basename(path)):
+        if not is_dir and not kind_of(os.path.basename(path)):
             raise ValueError("只允许删除照片或视频文件")
+        if is_dir and (within(path, self.fav_dir) or normcase(path) == normcase(self.fav_dir)):
+            raise ValueError("不能删除收藏夹目录")
 
-        # 若是收藏夹里的条目，先把映射清理掉
+        # 先移进回收站；这一步失败就整体放弃，避免收藏映射被提前清掉造成状态不一致
+        recycled = self._to_recycle(path)
+        if recycled is None:
+            # 安全优先：找不到回收站时宁可不删，也不做无法恢复的物理删除
+            raise ValueError("未找到回收站目录，已取消删除（避免数据无法恢复）")
+
+        # 若是收藏夹里的条目，把映射清理掉
         fav_copy = None
-        with self.guard:
-            src = self.fav_map.get(path, {}).get("src")
-            if src:
-                self.fav_map.pop(path, None)
-                self.fav_src.pop(src, None)
-                self._save_fav()
-            else:
-                fav_of = self.fav_src.pop(path, None)
-                if fav_of:
-                    self.fav_map.pop(fav_of, None)
+        if not is_dir:
+            with self.guard:
+                src = self.fav_map.get(path, {}).get("src")
+                if src:
+                    self.fav_map.pop(path, None)
+                    self.fav_src.pop(src, None)
                     self._save_fav()
-                    fav_copy = fav_of
-
-        os.remove(path)
+                else:
+                    fav_of = self.fav_src.pop(path, None)
+                    if fav_of:
+                        self.fav_map.pop(fav_of, None)
+                        self._save_fav()
+                        fav_copy = fav_of
 
         # 原始文件被删掉后，收藏夹里的硬链接/副本一并清理，避免留下孤儿文件
         if fav_copy and fav_copy != path and within(fav_copy, self.fav_dir):
@@ -1892,9 +1950,25 @@ class Library:
         with self.guard:
             self.dims.pop(path, None)
             self.vmeta.pop(path, None)
-            for r in list(self.index.keys()):
-                self.index.pop(r, None)
-        return {"ok": True, "path": path}
+        # 索引交给后台刷新，避免删除后马上全盘重扫
+        for r in self.all_roots():
+            try:
+                self._refresh_async(r)
+            except Exception:
+                pass
+        return {"ok": True, "path": path, "recycled": recycled}
+
+    def delete_many(self, paths):
+        """批量删除（文件或文件夹）。逐项返回结果，单项失败不影响其他项。"""
+        results = []
+        for p in paths:
+            try:
+                r = self.delete(p)
+                results.append({"path": p, "ok": True, "recycled": r.get("recycled")})
+            except Exception as e:
+                results.append({"path": p, "ok": False, "error": str(e)})
+        return {"ok": True, "results": results}
+
 
 
 # --------------------------------------------------------------------------
@@ -2210,6 +2284,23 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.thumbs.prune()
                 return self._json({"ok": True, "prune": result, "stats": self.thumbs.stats()})
             return self._json({"ok": True, "stats": self.thumbs.stats()})
+
+        # 批量删除：{'paths': [...], 'confirm': true}，文件与文件夹均可
+        if path == "/api/delete" and isinstance(payload.get("paths"), list):
+            if payload.get("confirm") is not True:
+                return self._fail(400, "缺少二次确认")
+            clean = []
+            for item in payload.get("paths") or []:
+                s = str(item or "")
+                if not s or "\x00" in s:
+                    continue
+                real = os.path.realpath(s)
+                if not lib.is_allowed(real):
+                    return self._fail(403, "路径不在授权目录内：" + s)
+                clean.append(real)
+            if not clean:
+                return self._fail(400, "没有可删除的项目")
+            return self._json(lib.delete_many(clean))
 
         p = payload.get("path")
         if not p:

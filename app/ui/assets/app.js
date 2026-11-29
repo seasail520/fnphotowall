@@ -247,6 +247,7 @@
   let ultraOpen = false;      // 应用内超清层是否打开（提前声明，供各函数安全引用）
   let viewerHistory = false;  // 大图是否已压入历史条目（用于拦截系统返回键）
   let ignorePop = 0;          // 主动 back() 时忽略随之而来的 popstate
+  const sel = { on: false, items: new Map() };   // 多选状态：path -> {name, kind, isDir}
   const state = {
     view: 'photo',
     feeds: {
@@ -287,6 +288,7 @@
     relayoutAll();
   }
   function setView(view, opts) {
+    if (sel.on) exitSelect();          // 切换视图时退出多选，避免选区跨视图残留
     state.view = view;
     dockItems.forEach(b => b.classList.toggle('is-active', b.dataset.view === view));
     $$('.view').forEach(v => v.classList.toggle('is-active', v.dataset.view === view));
@@ -548,6 +550,119 @@
   }
 
   /** 分批把卡片插入瀑布流，保持主线程可交互 */
+  /* ---------------- 多选删除 ---------------- */
+
+  function enterSelect() {
+    if (sel.on) return;
+    sel.on = true;
+    document.body.classList.add('is-selecting');
+    $('#selBar').hidden = false;
+    syncSelBar();
+  }
+
+  function exitSelect() {
+    sel.on = false;
+    sel.items.clear();
+    document.body.classList.remove('is-selecting');
+    $('#selBar').hidden = true;
+    $$('.card.is-sel, .folder-tile.is-sel').forEach(el => el.classList.remove('is-sel'));
+  }
+
+  function syncSelBar() {
+    $('#selCount').textContent = '已选 ' + sel.items.size + ' 项';
+  }
+
+  function toggleSelect(meta, el) {
+    if (sel.items.has(meta.path)) {
+      sel.items.delete(meta.path);
+      el.classList.remove('is-sel');
+    } else {
+      sel.items.set(meta.path, meta);
+      el.classList.add('is-sel');
+    }
+    syncSelBar();
+    if (!sel.items.size) exitSelect();
+  }
+
+  /** 长按 450ms 触发 pw:longpress；返回状态供 click 判断要不要吞掉这次点击 */
+  function bindLongPress(el) {
+    let timer = null, sx = 0, sy = 0, longFired = false, moved = false;
+    const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+
+    el.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      moved = false;
+      longFired = false;
+      sx = e.clientX; sy = e.clientY;
+      cancel();
+      timer = setTimeout(() => {
+        timer = null;
+        longFired = true;
+        el.dispatchEvent(new CustomEvent('pw:longpress'));
+        if (navigator.vibrate) { try { navigator.vibrate(12); } catch (err) {} }
+      }, 450);
+    });
+
+    el.addEventListener('pointermove', e => {
+      if (!timer) return;
+      if (Math.abs(e.clientX - sx) > 8 || Math.abs(e.clientY - sy) > 8) {
+        moved = true;
+        cancel();
+      }
+    });
+    el.addEventListener('pointerup', cancel);
+    el.addEventListener('pointercancel', cancel);
+
+    return {
+      consumed: () => { const v = longFired; longFired = false; return v; },
+      moved: () => moved
+    };
+  }
+
+  async function deleteSelected() {
+    const items = Array.from(sel.items.values());
+    if (!items.length) return;
+    const dirs = items.filter(i => i.isDir).length;
+    const ok = await confirmBox('删除所选项目',
+      '<b>' + items.length + '</b> 项将被删除' +
+      (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其内容）' : '') +
+      '，可在飞牛回收站中恢复。', '删除');
+    if (!ok) return;
+
+    const btn = $('#selDelete');
+    btn.disabled = true;
+    try {
+      const r = await post('/api/delete', { paths: items.map(i => i.path), confirm: true });
+      const results = r.results || [];
+      const failed = results.filter(x => !x.ok);
+      exitSelect();
+      await reloadAfterDelete();
+      if (failed.length) {
+        toast('已删除 ' + (items.length - failed.length) + ' 项，' + failed.length + ' 项失败：' + failed[0].error, true);
+      } else {
+        toast('已删除 ' + items.length + ' 项');
+      }
+    } catch (e) {
+      toast('删除失败：' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function reloadAfterDelete() {
+    if (state.view === 'folder') {
+      await loadFolder(state.folder.path, false);
+    } else {
+      await loadFeed(state.view, true);
+    }
+  }
+
+  $('#selCancel').addEventListener('click', exitSelect);
+  $('#selDelete').addEventListener('click', deleteSelected);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && sel.on) exitSelect();
+  });
+
   function appendCards(kind, items, startIndex, small) {
     return new Promise(resolve => {
       const grid = grids[kind];
@@ -562,7 +677,17 @@
           card.grid = grid;
           card.item = item;
           card.index = idx;
-          card.el.addEventListener('click', () => openViewer(kind, idx));
+          const meta = { path: item.path, name: item.name, kind: item.kind, isDir: false };
+          const lp = bindLongPress(card.el);
+          card.el.addEventListener('pw:longpress', () => {
+            if (!sel.on) enterSelect();
+            if (!sel.items.has(meta.path)) toggleSelect(meta, card.el);
+          });
+          card.el.addEventListener('click', () => {
+            if (lp.consumed()) return;             // 长按已进入多选，吞掉这次点击
+            if (sel.on) { toggleSelect(meta, card.el); return; }
+            openViewer(kind, idx);
+          });
           grid.add(card);
           frag.appendChild(card.el);
         }
@@ -784,7 +909,22 @@
         '</div>' +
         '<div class="folder-arrow"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg></div>';
       tile.querySelector('.fname').textContent = f.name;
-      tile.addEventListener('click', () => loadFolder(f.path, true));
+      // 「我的收藏」是虚拟入口，不参与多选删除
+      if (f.favorites) {
+        tile.addEventListener('click', () => loadFolder(f.path, true));
+      } else {
+        const meta = { path: f.path, name: f.name, kind: 'dir', isDir: true };
+        const lp = bindLongPress(tile);
+        tile.addEventListener('pw:longpress', () => {
+          if (!sel.on) enterSelect();
+          if (!sel.items.has(meta.path)) toggleSelect(meta, tile);
+        });
+        tile.addEventListener('click', () => {
+          if (lp.consumed()) return;
+          if (sel.on) { toggleSelect(meta, tile); return; }
+          loadFolder(f.path, true);
+        });
+      }
       grid.appendChild(tile);
     });
   }

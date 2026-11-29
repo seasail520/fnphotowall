@@ -572,6 +572,7 @@ img, video { display: block; max-width: 100%; }
 .viewer-stage img.is-dragging { cursor: grabbing; }
 .viewer-stage img,
 .viewer-stage video {
+  grid-area: 1 / 1;      /* 图片与视频叠在同一格：否则第二个元素会新建隐式行，视频被挤到下方并被工具栏遮住 */
   max-width: 100%;
   max-height: 100%;
   min-height: 0;
@@ -1513,3 +1514,82 @@ html[data-theme="light"] .btn.primary {
   font-size: 13px;
   color: var(--muted);
 }
+
+/* ============ 多选删除 ============ */
+.sel-bar {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 10px 8px 18px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--stroke-strong);
+  box-shadow: var(--shadow);
+  animation: selBarIn .18s var(--ease);
+  max-width: calc(100vw - 24px);
+}
+@keyframes selBarIn {
+  from { opacity: 0; transform: translate(-50%, -8px); }
+}
+.sel-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+.sel-acts { display: flex; align-items: center; gap: 8px; }
+.sel-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--stroke);
+  transition: .16s var(--ease);
+}
+.sel-btn:hover { background: var(--surface); border-color: var(--stroke-strong); }
+.sel-btn.danger {
+  color: #fff;
+  background: rgba(255, 109, 109, .92);
+  border-color: transparent;
+}
+.sel-btn.danger:hover { background: rgba(255, 109, 109, 1); }
+
+/* 选中态 */
+body.is-selecting .topbar { visibility: hidden; }   /* 让出顶部空间给操作条，避免叠字 */
+body.is-selecting .dock { opacity: 0; pointer-events: none; transform: translateY(8px); }
+.card.is-sel::before,
+.folder-tile.is-sel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 2px solid var(--accent);
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 4;
+}
+.card.is-sel::after,
+.folder-tile.is-sel::after {
+  content: "✓";
+  position: absolute;
+  top: 8px; right: 8px;
+  z-index: 5;
+  width: 22px; height: 22px;
+  display: grid; place-items: center;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--accent-ink);
+  background: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .35);
+}
+.card, .folder-tile { position: relative; }
+body.is-selecting .card, body.is-selecting .folder-tile { cursor: pointer; }
