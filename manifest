@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.3.21
+version               = 1.4.0
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -11,4 +11,4 @@ desktop_uidir         = ui
 desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 checkport             = false
-changelog             = v1.3.21：修正删除报权限不足的根因。应用进程实际以 gid 977（fnphotowall 组）运行，不带 AppUsers 附加组，此前把目录属组设为 AppUsers 对应用无效；修复脚本与错误提示改为 fnphotowall 组，并提示 chgrp 会清零组权限位、必须补 chmod。
+changelog             = v1.4：大图预览垂直居中——手机端按工具栏实际高度留白，照片在标题栏与工具栏之间精确居中；双击缩放改为分级——普通照片在原始与 2.6× 之间切换，24MP 及以上照片支持 1× → 2.6× → 5.2× 两级放大，再按相反顺序逐级退回；修复触摸双击被浏览器合成 dblclick 二次触发、导致放大后立即还原的问题。

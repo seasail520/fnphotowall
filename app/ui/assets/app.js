@@ -1279,6 +1279,19 @@
     return state.feeds[from].items;
   }
 
+  // 舞台底部留白取工具栏实际占位，图片才能在工具栏上方的区域垂直居中
+  function syncViewerDockPad() {
+    const dock = document.getElementById('dock');
+    if (!dock || !viewer) return;
+    const r = dock.getBoundingClientRect();
+    // 工具栏隐藏（如多选态）时用兜底值，避免留白塌成 0
+    const pad = r.height > 0 && r.top > 0
+      ? Math.max(0, window.innerHeight - r.top)
+      : 0;
+    if (pad > 0) viewer.style.setProperty('--vdock', pad + 'px');
+    else viewer.style.removeProperty('--vdock');
+  }
+
   function openViewer(from, index) {
     state.viewer.from = from;
     state.viewer.items = currentItems(from).slice();
@@ -1288,6 +1301,7 @@
     viewer.setAttribute('aria-hidden', 'false');
     document.body.style.overflow = 'hidden';
     closeSheet(true);
+    syncViewerDockPad();
     renderViewer();
     pushViewerHistory();       // 给系统返回键留一层缓冲，避免直接退出应用
   }
@@ -1384,13 +1398,58 @@
     clampZoomPan();
     applyZoom(animate);
   }
+  /* 双击分级缩放：
+     普通照片 1x ↔ 第一级；
+     24MP 及以上照片 1x → 一级 → 二级，再按原路逐级退回。
+     双击位置作为缩放锚点，光标下的像素保持不动。 */
+  const ZOOM_L1 = 2.6;
+  const ZOOM_L2 = 5.2;
+  const BIG_PHOTO_PX = 24e6;      // 宽高乘积达到 24MP 才启用第二级
+  let zoomDir = 1;                 // 1 = 逐级放大，-1 = 逐级缩小
+
+  /** 原图像素总数。索引里带的是图片头解析出的原始尺寸，比当前预览图更准。 */
+  function photoPixels() {
+    const it = state.viewer.items[state.viewer.index];
+    const w = (it && it.w) || vImage.naturalWidth || 0;
+    const h = (it && it.h) || vImage.naturalHeight || 0;
+    return w * h;
+  }
+
+  function zoomLadder() {
+    return photoPixels() >= BIG_PHOTO_PX ? [1, ZOOM_L1, ZOOM_L2] : [1, ZOOM_L1];
+  }
+
+  /** 缩放到指定倍率，并保持 (px,py) 处的像素不动 */
+  function zoomTo(px, py, target, animate) {
+    target = clamp(target, 1, zoomMaxFor());
+    if (Math.abs(target - zoom.s) < 0.002) return;
+    if (target <= 1.001) { resetZoom(animate); return; }
+    const r = vImage.getBoundingClientRect();
+    const bcx = r.left + r.width / 2 - zoom.x;
+    const bcy = r.top + r.height / 2 - zoom.y;
+    const dx = (px - bcx - zoom.x) / zoom.s;
+    const dy = (py - bcy - zoom.y) / zoom.s;
+    zoom.s = target;
+    zoom.x = px - bcx - dx * zoom.s;
+    zoom.y = py - bcy - dy * zoom.s;
+    clampZoomPan();
+    applyZoom(animate);
+  }
+
   function zoomToggle(px, py) {
-    if (zoom.s > 1.05) {
-      zoom.s = 1; zoom.x = 0; zoom.y = 0;
-      applyZoom(true);
-    } else {
-      zoomAt(px, py, 2.6, true);
-    }
+    const ladder = zoomLadder();
+    const maxIdx = ladder.length - 1;
+    // 取最接近的档位，用户捏合到中间倍率时也能接着走
+    let idx = 0, best = Infinity;
+    ladder.forEach((v, i) => {
+      const d = Math.abs(zoom.s - v);
+      if (d < best) { best = d; idx = i; }
+    });
+    if (idx <= 0) zoomDir = 1;
+    if (idx >= maxIdx) zoomDir = -1;
+    const next = clamp(idx + zoomDir, 0, maxIdx);
+    if (next === 0) zoomDir = 1;          // 回到原始后，下次重新放大
+    zoomTo(px, py, ladder[next], true);
   }
 
   // 滚轮 / 触控板捏合
@@ -1401,9 +1460,14 @@
     zoomAt(e.clientX, e.clientY, factor, false);
   }, { passive: false });
 
+  // 触摸双击已经处理过的短时间内，忽略浏览器合成的 dblclick，
+  // 否则同一次手势会执行两次 toggle，放大后立刻又被还原。
+  let touchZoomAt = 0;
+
   // 双击放大 / 复原
   vImage.addEventListener('dblclick', e => {
     if (!canZoom()) return;
+    if (Date.now() - touchZoomAt < 600) return;
     e.preventDefault();
     zoomToggle(e.clientX, e.clientY);
   });
@@ -1479,6 +1543,7 @@
     const dy = Math.abs(t.clientY - lastTapY);
     if (now - lastTap < 320 && dx < 40 && dy < 40) {
       lastTap = 0;
+      touchZoomAt = Date.now();
       zoomToggle(t.clientX, t.clientY);
     } else {
       lastTap = now;
@@ -2075,6 +2140,7 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden) relayoutAll(); });
     let rt = 0;
     window.addEventListener('resize', () => {
+    syncViewerDockPad();
       clearTimeout(rt);
       rt = setTimeout(relayoutAll, 120);
     }, { passive: true });

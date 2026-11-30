@@ -890,7 +890,8 @@ img, video { display: block; max-width: 100%; }
   .dock-inner { border-radius: 20px; padding: 6px; }
   .dock-item { padding: 7px 2px; font-size: 10.5px; }
   .dock-item svg { width: 20px; height: 20px; }
-  .viewer-stage { padding: 0 4px; }
+  /* 底部按工具栏实际高度留白，图片才能在「标题栏以下、工具栏以上」的区域里垂直居中 */
+  .viewer-stage { padding: 0 4px var(--vdock, calc(75px + var(--safe-b))); }
   .viewer-stage img, .viewer-stage video { border-radius: 6px; }
   .nav-arrow { display: none; }
   .viewer-dock { margin-bottom: calc(10px + var(--safe-b)); width: calc(100% - 24px); }
