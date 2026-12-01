@@ -271,6 +271,19 @@
     viewer: { items: [], index: 0, open: false, sheet: false, from: 'photo' }
   };
 
+  // 地址栏搜索：结果只覆盖文件夹视图的内容区，不影响导航与其它视图
+  const searchEl = {
+    box: $('#searchBox'),
+    input: $('#searchInput'),
+    close: $('#searchClose'),
+    view: $('#searchView'),
+    list: $('#searchList'),
+    summary: $('#searchSummary'),
+    empty: $('#searchEmpty'),
+    folderView: $('#view-folder')
+  };
+  const search = { q: '', files: [], folders: [], seq: 0, timer: 0, base: '' };
+
   const grids = {
     photo: new Masonry($('#grid-photo'), { minCol: 288, gap: 12, maxCols: 6 }),
     video: new Masonry($('#grid-video'), { minCol: 288, gap: 12, maxCols: 6 }),
@@ -302,6 +315,7 @@
   }
   function setView(view, opts) {
     if (sel.on) exitSelect();          // 切换视图时退出多选，避免选区跨视图残留
+    if (view !== 'folder' && search.q) clearSearch();   // 搜索只在文件夹视图里有意义
     state.view = view;
     dockItems.forEach(b => b.classList.toggle('is-active', b.dataset.view === view));
     $$('.view').forEach(v => v.classList.toggle('is-active', v.dataset.view === view));
@@ -865,7 +879,160 @@
     return data;
   }
 
+  /* ---------------- 文件夹搜索 ---------------- */
+  function searchOpen(open) {
+    searchEl.box.classList.toggle('is-open', open);
+    if (open) setTimeout(() => searchEl.input.focus(), 40);
+  }
+
+  function clearSearch(keepOpen) {
+    search.seq++;
+    search.q = '';
+    search.files = [];
+    search.folders = [];
+    searchEl.input.value = '';
+    searchEl.close.hidden = true;
+    searchEl.list.innerHTML = '';
+    searchEl.view.hidden = true;
+    searchEl.folderView.classList.remove('is-searching');
+    if (!keepOpen) searchOpen(false);
+  }
+
+  function searchHighlight(name, q) {
+    const safe = escapeHtml(name);
+    if (!q) return safe;
+    const at = name.toLowerCase().indexOf(q.toLowerCase());
+    if (at < 0) return safe;
+    return escapeHtml(name.slice(0, at)) + '<em>' +
+           escapeHtml(name.slice(at, at + q.length)) + '</em>' +
+           escapeHtml(name.slice(at + q.length));
+  }
+
+  function searchRelPath(p) {
+    const base = (search.base || state.folder.path || '').replace(/[\\\/]+$/, '');
+    if (!base) return p;
+    return p.toLowerCase().indexOf(base.toLowerCase()) === 0
+      ? p.slice(base.length).replace(/^[\\\/]+/, '')
+      : p;
+  }
+
+  function searchRow(item, isDir) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'search-item';
+    const nameHtml = searchHighlight(item.name, search.q);
+    const sub = (isDir ? (item.rel || '') : searchRelPath(item.path)).replace(/\\/g, '/');
+    const subHtml = sub && sub !== item.name
+      ? '<span class="search-path">' + escapeHtml(sub) + '</span>'
+      : '';
+    const icon = isDir
+      ? '<span class="search-dir-icon">' + FOLDER_SVG + '</span>'
+      : '<img class="search-thumb" loading="lazy" alt="" src="' +
+        thumbUrl(item.path, 160, item.mtime) + '">';
+    row.innerHTML = icon +
+      '<span class="search-meta">' +
+        '<span class="search-name">' + nameHtml + '</span>' + subHtml +
+      '</span>';
+    if (isDir) {
+      row.addEventListener('click', () => {
+        clearSearch();
+        loadFolder(item.path, true);
+      });
+    } else {
+      row.addEventListener('click', () => {
+        const idx = search.files.findIndex(x => x.path === item.path);
+        openViewer('search', idx < 0 ? 0 : idx);
+      });
+    }
+    return row;
+  }
+
+  function renderSearchResults(d) {
+    const files = d.files || [];
+    const folders = d.folders || [];
+    const total = d.total || 0;
+    const baseName = String(d.base || '').split(/[\\\/]/).filter(Boolean).pop() || '';
+    searchEl.list.innerHTML = '';
+    searchEl.empty.hidden = total > 0;
+    searchEl.summary.innerHTML = total
+      ? (baseName ? '在 <b>' + escapeHtml(baseName) + '</b> 中找到 ' : '找到 ') +
+        '<b>' + total + '</b> 项' +
+        (d.truncated ? '，仅显示前 ' + (files.length + folders.length) + ' 项' : '')
+      : '';
+    const frag = document.createDocumentFragment();
+    folders.forEach(f => frag.appendChild(searchRow(f, true)));
+    files.forEach(f => frag.appendChild(searchRow(f, false)));
+    searchEl.list.appendChild(frag);
+  }
+
+  async function doSearch() {
+    const q = searchEl.input.value.trim();
+    const token = ++search.seq;
+    search.q = q;
+    searchEl.close.hidden = !q;
+    if (!q) { clearSearch(true); return; }
+
+    searchEl.folderView.classList.add('is-searching');
+    searchEl.view.hidden = false;
+    searchEl.empty.hidden = true;
+    searchEl.list.innerHTML = '';
+    searchEl.summary.textContent = '搜索中…';
+    try {
+      const d = await withTimeout(
+        api('/api/search?q=' + encodeURIComponent(q) +
+            '&path=' + encodeURIComponent(state.folder.path || '') +
+            '&limit=200'),
+        20000, '搜索超时，请缩小范围后重试');
+      if (token !== search.seq) return;
+      search.files = d.files || [];
+      search.folders = d.folders || [];
+      search.base = d.base || '';
+      renderSearchResults(d);
+    } catch (e) {
+      if (token !== search.seq) return;
+      search.files = [];
+      search.folders = [];
+      searchEl.summary.textContent = '';
+      searchEl.empty.hidden = false;
+      toast('搜索失败：' + e.message, true);
+    }
+  }
+
+  searchEl.input.addEventListener('input', () => {
+    searchEl.close.hidden = !searchEl.input.value.trim();
+    clearTimeout(search.timer);
+    search.timer = setTimeout(doSearch, 320);
+  });
+
+  searchEl.input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(search.timer);
+      doSearch();
+    } else if (e.key === 'Escape') {
+      clearSearch();
+    }
+  });
+
+  searchEl.close.addEventListener('click', e => {
+    e.stopPropagation();
+    clearSearch(true);
+    searchEl.input.focus();
+  });
+
+  // 手机端默认只显示图标，点一下展开成整条输入框
+  searchEl.box.addEventListener('click', () => {
+    if (!searchEl.box.classList.contains('is-open')) searchOpen(true);
+  });
+
+  searchEl.input.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (!searchEl.input.value.trim()) searchOpen(false);
+    }, 180);
+  });
+
   async function loadFolder(path, push, refresh) {
+    if (search.q) clearSearch();       // 任何目录跳转都会退出搜索状态
     const st = state.folder;
     // 每次加载递增序号：并发/快速连点时，只有最新一次的结果会落地，旧的直接丢弃
     const token = ++st.seq;
@@ -1276,6 +1443,7 @@
       const d = state.folder.data;
       return (d && d.files) || [];
     }
+    if (from === 'search') return search.files;
     return state.feeds[from].items;
   }
 
@@ -1405,7 +1573,6 @@
   const ZOOM_L1 = 2.6;
   const ZOOM_L2 = 5.2;
   const BIG_PHOTO_PX = 24e6;      // 宽高乘积达到 24MP 才启用第二级
-  let zoomDir = 1;                 // 1 = 逐级放大，-1 = 逐级缩小
 
   /** 原图像素总数。索引里带的是图片头解析出的原始尺寸，比当前预览图更准。 */
   function photoPixels() {
@@ -1445,11 +1612,9 @@
       const d = Math.abs(zoom.s - v);
       if (d < best) { best = d; idx = i; }
     });
-    if (idx <= 0) zoomDir = 1;
-    if (idx >= maxIdx) zoomDir = -1;
-    const next = clamp(idx + zoomDir, 0, maxIdx);
-    if (next === 0) zoomDir = 1;          // 回到原始后，下次重新放大
-    zoomTo(px, py, ladder[next], true);
+    // 已在最高档：一次双击直接回到原始倍率，不再逐级退回
+    if (idx >= maxIdx) { resetZoom(true); return; }
+    zoomTo(px, py, ladder[idx + 1], true);
   }
 
   // 滚轮 / 触控板捏合

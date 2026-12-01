@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.4.0
+version               = 1.4.1
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -11,4 +11,4 @@ desktop_uidir         = ui
 desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 checkport             = false
-changelog             = v1.4：大图预览垂直居中——手机端按工具栏实际高度留白，照片在标题栏与工具栏之间精确居中；双击缩放改为分级——普通照片在原始与 2.6× 之间切换，24MP 及以上照片支持 1× → 2.6× → 5.2× 两级放大，再按相反顺序逐级退回；修复触摸双击被浏览器合成 dblclick 二次触发、导致放大后立即还原的问题。
+changelog             = v1.4.1：双击退出简化——放大状态下双击一次直接回到原始倍率，不再逐级退回（进入仍按 1× → 2.6× → 5.2× 逐级）；文件夹视图地址栏右侧新增搜索框，可按关键词查找当前目录及子目录下的文件与文件夹，点击文件夹进入、点击文件打开大图；移动端搜索框收起为图标，点按展开。

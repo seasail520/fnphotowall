@@ -1045,6 +1045,7 @@ class Library:
         self.fav_map = {}          # fav_path -> {"src","name","ts"}
         self.fav_src = {}          # src_path -> fav_path
         self.probe_pending = set()
+        self._dir_cache = {}       # base -> (ts, [目录路径])，供搜索用
         try:
             os.makedirs(self.fav_dir, exist_ok=True)
         except OSError as e:
@@ -1662,6 +1663,87 @@ class Library:
         files.sort(key=lambda x: x["name"].lower())
         return folders, files
 
+    # ---------- 搜索 ----------
+    def _dirs_for(self, base):
+        """递归列出 base 下的所有目录（跳过隐藏目录与常见系统目录），带缓存。"""
+        key = normcase(base)
+        now = time.time()
+        with self.guard:
+            hit = self._dir_cache.get(key)
+            if hit and now - hit[0] < 90:
+                return hit[1]
+        dirs = []
+        stack = [base]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as scan:
+                    for e in scan:
+                        try:
+                            if not e.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                        n = e.name
+                        if n in SKIP_DIRS or n.startswith("."):
+                            continue
+                        dirs.append(e.path)
+                        stack.append(e.path)
+            except OSError:
+                continue
+        with self.guard:
+            self._dir_cache[key] = (now, dirs)
+        return dirs
+
+    def search(self, keyword, base=None, limit=200):
+        """在 base 之下按名称关键词查找文件与文件夹。文件来自内存索引，文件夹现场扫描并缓存。"""
+        kw = (keyword or "").strip().lower()
+        if not kw:
+            return {"q": "", "base": "", "folders": [], "files": [],
+                    "total": 0, "truncated": False}
+
+        if not base:
+            base = self.media_roots[0] if self.media_roots else ""
+        if not base or not os.path.isdir(base):
+            raise ValueError("搜索起始目录不存在")
+        base = os.path.realpath(base)
+        if not self.is_allowed(base):
+            raise ValueError("该路径不在授权目录内")
+
+        files = []
+        for root, ent in list(self.index.items()):
+            # 收藏夹里的条目与相册重复，搜索时只走相册
+            if normcase(root) == normcase(self.fav_dir):
+                continue
+            for it in ent.get("items") or []:
+                if kw in it["name"].lower() and within(it["path"], base):
+                    files.append(it)
+
+        folders = []
+        for d in self._dirs_for(base):
+            name = os.path.basename(d)
+            if kw in name.lower():
+                folders.append({"path": d, "name": name,
+                                "rel": os.path.relpath(d, base)})
+
+        def rank(name):
+            n = name.lower()
+            return (0 if n.startswith(kw) else 1, n)
+
+        files.sort(key=lambda it: rank(it["name"]))
+        folders.sort(key=lambda f: rank(f["name"]))
+
+        total = len(files) + len(folders)
+        truncated = len(files) > limit or len(folders) > limit
+        return {
+            "q": keyword,
+            "base": base,
+            "files": [self.serialize(it) for it in files[:limit]],
+            "folders": folders[:limit],
+            "total": total,
+            "truncated": truncated,
+        }
+
     def folder_list(self, path):
         """返回当前目录的子文件夹与媒体文件。path 为空表示虚拟根。"""
         if not path:
@@ -2242,6 +2324,19 @@ class Handler(BaseHTTPRequestHandler):
             if self._qp(query, "refresh") == "1":
                 lib.invalidate_if_stale(20)
             return self._json(lib.folder_list(p))
+
+        if path == "/api/search":
+            q = self._qp(query, "q") or ""
+            base = self._qp(query, "path") or ""
+            try:
+                limit = int(self._qp(query, "limit") or 200)
+            except ValueError:
+                limit = 200
+            limit = max(1, min(limit, 500))
+            try:
+                return self._json(lib.search(q, base or None, limit))
+            except ValueError as e:
+                return self._fail(400, str(e))
 
         if path == "/api/detail":
             p = self._target(query)
