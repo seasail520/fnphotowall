@@ -321,19 +321,59 @@
     applyTheme(t);
     relayoutAll();
   }
+  // 各视图的滚动位置：切走时记下，切回来恢复，避免每次都跳回顶部
+  const viewScroll = { photo: 0, video: 0 };
+  const folderScroll = { path: null, y: 0 };
+  let scrollFixTimer = 0;
+
+  const currentScroll = () => window.scrollY || window.pageYOffset || 0;
+
   function setView(view, opts) {
     if (sel.on) exitSelect();          // 切换视图时退出多选，避免选区跨视图残留
     if (view !== 'folder' && search.q) clearSearch();   // 搜索只在文件夹视图里有意义
+
+    const prev = state.view;
+    const sameView = prev === view;
+    if (!sameView) {
+      if (prev === 'folder') {
+        folderScroll.path = state.folder.path;
+        folderScroll.y = currentScroll();
+      } else {
+        viewScroll[prev] = currentScroll();
+      }
+    }
+
     state.view = view;
     dockItems.forEach(b => b.classList.toggle('is-active', b.dataset.view === view));
     $$('.view').forEach(v => v.classList.toggle('is-active', v.dataset.view === view));
     document.body.dataset.view = view;
-    window.scrollTo({ top: 0, behavior: opts && opts.instant ? 'auto' : 'auto' });
+
+    // 目标位置：同一个视图保持不变；文件夹视图只在路径没变时恢复
+    let target = 0;
+    if (!sameView) {
+      if (view === 'folder') {
+        target = (folderScroll.path === state.folder.path) ? folderScroll.y : 0;
+      } else {
+        target = viewScroll[view] || 0;
+      }
+    }
+    window.scrollTo({ top: target, behavior: 'auto' });
+
     requestAnimationFrame(() => {
       if (view === 'photo' || view === 'video') grids[view].layout();
       else grids.folder.layout();
     });
-    nextFrame(() => grids[view] && grids[view].layout());
+    nextFrame(() => {
+      if (grids[view]) grids[view].layout();
+      if (target > 0) {
+        // 布局高度落定后再校一次：图片高度算完后内容变长，第一次定位可能被截断
+        window.scrollTo({ top: target, behavior: 'auto' });
+        clearTimeout(scrollFixTimer);
+        scrollFixTimer = setTimeout(() => {
+          if (state.view === view) window.scrollTo({ top: target, behavior: 'auto' });
+        }, 90);
+      }
+    });
     if (view === 'folder' && !state.folder.data && !(opts && opts.skipLoad)) loadFolder(state.folder.path, false);
     // 视频流按需加载：打开相册时只请求图片，切到视频再拉，缩短首屏等待
     if (view === 'video' && !state.feeds.video.loaded) loadFeed('video', true);
@@ -1066,6 +1106,8 @@
       renderFolderFiles(data);
       syncNavButtons();
       $('#copyPath').disabled = !st.path;
+      // 手动导航（进入子目录、前进后退）回到顶部；视图切换由 setView 负责恢复位置
+      if (push) window.scrollTo({ top: 0, behavior: 'auto' });
     } catch (e) {
       if (token === st.seq) toast('打开文件夹失败：' + e.message, true);
     } finally {
@@ -1476,6 +1518,7 @@
     state.viewer.items = currentItems(from).slice();
     state.viewer.index = index;
     state.viewer.open = true;
+    state.viewer.scrollY = window.scrollY || window.pageYOffset || 0;   // 关闭时回到原位
     viewer.classList.add('is-open');
     viewer.setAttribute('aria-hidden', 'false');
     document.body.style.overflow = 'hidden';
@@ -1488,6 +1531,7 @@
 
   function closeViewer(fromPop) {
     if (!state.viewer.open) return;
+    const backY = state.viewer.scrollY || 0;
     state.viewer.open = false;
     if (typeof closeUltra === 'function') closeUltra();
     viewer.classList.remove('is-open');
@@ -1497,6 +1541,11 @@
     stopVideo();
     resetZoom(false);
     resetSlide();
+    // 关闭遮罩后把页面滚回打开前的位置，避免回到列表顶部
+    if (backY > 0) {
+      window.scrollTo({ top: backY, behavior: 'auto' });
+      requestAnimationFrame(() => window.scrollTo({ top: backY, behavior: 'auto' }));
+    }
     if (fromPop === true) viewerHistory = false;   // 历史已被返回键消费
     else dropViewerHistory();                      // 主动关闭：把缓冲的那条弹掉
   }
