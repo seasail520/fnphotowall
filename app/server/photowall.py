@@ -1883,6 +1883,39 @@ class Library:
         return data
 
     # ---------- 收藏 / 删除 ----------
+    # ---------- 收藏夹索引的增量维护 ----------
+    # 早先每次收藏 / 取消都直接丢掉收藏夹索引，下次打开要整目录重扫。
+    # 改成在已有索引上增删单条，打开收藏夹时不必再等扫描。
+    def _fav_index_add(self, target, name):
+        ent = self.index.get(self.fav_dir)
+        if not ent or ent.get("items") is None:
+            return
+        items = ent["items"]
+        if any(it.get("path") == target for it in items):
+            return
+        kind = kind_of(name)
+        if not kind:
+            return
+        try:
+            st = os.stat(target)
+        except OSError:
+            self.index.pop(self.fav_dir, None)
+            return
+        items.append({
+            "path": target, "name": name, "kind": kind, "ext": ext_of(name),
+            "size": st.st_size, "mtime": int(st.st_mtime), "rnd": 0, "_c": False,
+        })
+        ent["_sorted"] = {}
+
+    def _fav_index_remove(self, target):
+        ent = self.index.get(self.fav_dir)
+        if not ent or not ent.get("items"):
+            return
+        before = len(ent["items"])
+        ent["items"] = [it for it in ent["items"] if it.get("path") != target]
+        if len(ent["items"]) != before:
+            ent["_sorted"] = {}
+
     def add_favorite(self, src):
         src = os.path.realpath(src)
         if not self.is_allowed(src) or not os.path.isfile(src):
@@ -1931,7 +1964,7 @@ class Library:
             self.fav_map[target] = {"src": src, "name": base, "ts": int(time.time())}
             self.fav_src[src] = target
             self._save_fav()
-            self.index.pop(self.fav_dir, None)
+            self._fav_index_add(target, base)
         return {"ok": True, "fav": target, "already": False}
 
     def remove_favorite(self, src):
@@ -1941,7 +1974,8 @@ class Library:
             if target:
                 self.fav_map.pop(target, None)
             self._save_fav()
-            self.index.pop(self.fav_dir, None)
+            if target:
+                self._fav_index_remove(target)
         # 只删除收藏夹里的那个目录项（硬链接 / 符号链接 / 副本），原始文件不受影响
         if target and target != src and within(target, self.fav_dir):
             try:

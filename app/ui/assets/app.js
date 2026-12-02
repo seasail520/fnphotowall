@@ -239,20 +239,28 @@
     return card;
   }
 
+  function applyCardHeart(el, fav) {
+    let heart = el.querySelector('.card-heart');
+    const capFav = el.querySelector('.cap-fav');
+    if (fav && !heart) {
+      heart = document.createElement('div');
+      heart.className = 'card-heart';
+      heart.innerHTML = HEART;
+      el.appendChild(heart);
+    } else if (!fav && heart) {
+      heart.remove();
+    }
+    if (capFav) capFav.style.display = fav ? '' : 'none';
+  }
+
+  // 只走已渲染卡片的数组，不再对整个文档做 .card 查询
   function refreshCardHeart(path, fav) {
-    $$('.card').forEach(el => {
-      if (el.dataset.path !== path) return;
-      let heart = el.querySelector('.card-heart');
-      const capFav = el.querySelector('.cap-fav');
-      if (fav && !heart) {
-        heart = document.createElement('div');
-        heart.className = 'card-heart';
-        heart.innerHTML = HEART;
-        el.appendChild(heart);
-      } else if (!fav && heart) {
-        heart.remove();
-      }
-      if (capFav) capFav.style.display = fav ? '' : 'none';
+    ['photo', 'video', 'folder'].forEach(k => {
+      const g = grids[k];
+      if (!g || !g.cards) return;
+      g.cards.forEach(c => {
+        if (c.item && c.item.path === path && c.el) applyCardHeart(c.el, fav);
+      });
     });
   }
 
@@ -1242,6 +1250,9 @@
   const vImage = $('#vImage');
   const vVideo = $('#vVideo');
   const vStage = $('#vStage');
+  const vFrame = $('#vFrame');
+  let slideToken = 0;         // 滑动切图序号，用于打断过期的动画回调
+  let slideBusyUntil = 0;     // 动画进行中，忽略连击
   const sheet = $('#sheet');
   let swapToken = 0;
 
@@ -1470,6 +1481,7 @@
     document.body.style.overflow = 'hidden';
     closeSheet(true);
     syncViewerDockPad();
+    resetSlide();
     renderViewer();
     pushViewerHistory();       // 给系统返回键留一层缓冲，避免直接退出应用
   }
@@ -1484,6 +1496,7 @@
     closeSheet(true);
     stopVideo();
     resetZoom(false);
+    resetSlide();
     if (fromPop === true) viewerHistory = false;   // 历史已被返回键消费
     else dropViewerHistory();                      // 主动关闭：把缓冲的那条弹掉
   }
@@ -1795,20 +1808,64 @@
     btn.querySelector('span').textContent = fav ? '已收藏' : '收藏';
   }
 
+  /* 切换图片：先横向滑出，换图后从另一侧滑入。
+     位移放在 .viewer-frame 上，图片自身的缩放 transform 不受影响。 */
+  function slideFrame(x, dur) {
+    if (!vFrame) return;
+    vFrame.style.transition = dur ? 'transform ' + dur + 'ms cubic-bezier(.22,.61,.36,1)' : 'none';
+    vFrame.style.transform = x ? 'translate3d(' + x + 'px,0,0)' : 'translate3d(0,0,0)';
+  }
+
+  function resetSlide() {
+    if (!vFrame) return;
+    slideToken++;
+    slideBusyUntil = 0;
+    vFrame.style.transition = 'none';
+    vFrame.style.transform = 'translate3d(0,0,0)';
+    vFrame.style.opacity = '1';
+  }
+
   function go(delta) {
-    if (ultraOpen) return;   // 超清层打开时不切图
+    if (ultraOpen) return;                       // 超清层打开时不切图
     const v = state.viewer;
     const next = v.index + delta;
-    if (next < 0 || next >= v.items.length) return;
-    v.index = next;
-    if (state.viewer.sheet) { /* 保持详情打开，同步内容 */ }
-    renderViewer();
+    if (next < 0 || next >= v.items.length) { slideFrame(0, 200); return; }
+    if (!vFrame) {                               // 兜底：没有动画容器时按原逻辑直接换
+      v.index = next;
+      renderViewer();
+      return;
+    }
+
+    const now = Date.now();
+    if (now < slideBusyUntil) return;            // 动画期间忽略连击
+    slideBusyUntil = now + 340;
+    const token = ++slideToken;
+    const shift = Math.min((window.innerWidth || 390) * 0.32, 190);
+
+    vFrame.style.transition = 'transform .15s cubic-bezier(.4,0,.85,.5), opacity .15s ease';
+    vFrame.style.transform = 'translate3d(' + (delta > 0 ? -shift : shift) + 'px,0,0)';
+    vFrame.style.opacity = '0';
+
+    setTimeout(() => {
+      if (token !== slideToken) return;
+      v.index = next;
+      renderViewer();
+      vFrame.style.transition = 'none';
+      vFrame.style.transform = 'translate3d(' + (delta > 0 ? shift : -shift) + 'px,0,0)';
+      vFrame.style.opacity = '0';
+      void vFrame.offsetWidth;                   // 强制回流，让下面的过渡真正生效
+      vFrame.style.transition = 'transform .2s cubic-bezier(.22,.61,.36,1), opacity .2s ease';
+      vFrame.style.transform = 'translate3d(0,0,0)';
+      vFrame.style.opacity = '1';
+      setTimeout(() => { if (token === slideToken) vFrame.style.transition = ''; }, 230);
+    }, 150);
   }
 
   $('#vPrev').addEventListener('click', () => go(-1));
   $('#vNext').addEventListener('click', () => go(1));
   $('#vClose').addEventListener('click', () => closeViewer());
   vStage.addEventListener('click', e => {
+    if (Date.now() - swipeEndAt < 350) return;   // 刚滑完手，别把这次松手当成点击
     if (e.target === vStage) closeViewer();
   });
 
@@ -1835,51 +1892,96 @@
     else if (e.key === '0') resetZoom(true);
   });
 
-  /* 触摸滑动（放大或双指时交给缩放/拖动处理） */
-  let touchX = 0, touchY = 0, touchT = 0;
+  /* 触摸滑动：跟手位移，松手按方向切换；放大或双指时交给缩放/拖动 */
+  let swipe = null;
+  let swipeEndAt = 0;
+
   vStage.addEventListener('touchstart', e => {
-    if (e.touches.length !== 1) return;
-    touchX = e.touches[0].clientX;
-    touchY = e.touches[0].clientY;
-    touchT = Date.now();
+    if (e.touches.length !== 1 || zoom.s > 1.01 || pinch) { swipe = null; return; }
+    swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY,
+              dx: 0, active: false, t: Date.now() };
   }, { passive: true });
+
+  vStage.addEventListener('touchmove', e => {
+    if (!swipe || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - swipe.x;
+    const dy = t.clientY - swipe.y;
+    if (!swipe.active) {
+      if (Math.abs(dx) < 10) return;
+      if (Math.abs(dy) > Math.abs(dx) * 1.3) { swipe = null; return; }   // 纵向手势，交回页面
+      swipe.active = true;
+    }
+    if (e.cancelable) e.preventDefault();
+    swipe.dx = dx;
+    const v = state.viewer;
+    const atEdge = (dx > 0 && v.index === 0) || (dx < 0 && v.index === v.items.length - 1);
+    slideFrame(atEdge ? dx * 0.3 : dx, 0);      // 到头了给阻尼，手感上知道没有下一张
+  }, { passive: false });
+
   vStage.addEventListener('touchend', e => {
-    if (!e.changedTouches.length) return;
-    if (zoom.s > 1.01 || pinch) return;      // 放大状态不切图
-    const dx = e.changedTouches[0].clientX - touchX;
-    const dy = e.changedTouches[0].clientY - touchY;
-    const dt = Date.now() - touchT;
-    if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.6 && dt < 700) {
-      go(dx < 0 ? 1 : -1);
+    if (!swipe) return;
+    const s = swipe;
+    swipe = null;
+    if (!s.active) return;
+    swipeEndAt = Date.now();
+    const w = window.innerWidth || 390;
+    const speed = Math.abs(s.dx) / Math.max(1, Date.now() - s.t);
+    if (Math.abs(s.dx) > w * 0.2 || (speed > 0.4 && Math.abs(s.dx) > 24)) {
+      go(s.dx < 0 ? 1 : -1);
+    } else {
+      slideFrame(0, 220);                        // 没到阈值，弹回原位
     }
   }, { passive: true });
 
   /* ---------------- 收藏 ---------------- */
-  async function toggleFavorite() {
+  // 乐观更新：点击立刻翻转状态，请求在后台跑。按 path 串行提交，
+  // 连续点击也能落到最后一次意图，避免响应乱序导致状态打架。
+  const favQueue = new Map();     // path -> { want, running }
+
+  function setItemFav(path, fav) {
+    ['photo', 'video'].forEach(k => {
+      state.feeds[k].items.forEach(it => { if (it.path === path) it.fav = fav; });
+    });
+    if (state.folder.data) {
+      (state.folder.data.files || []).forEach(it => { if (it.path === path) it.fav = fav; });
+    }
+    if (search.files && search.files.length) {
+      search.files.forEach(it => { if (it.path === path) it.fav = fav; });
+    }
+    state.viewer.items.forEach(it => { if (it.path === path) it.fav = fav; });
+    const cur = state.viewer.items[state.viewer.index];
+    if (cur && cur.path === path && state.viewer.open) updateFavButton(fav);
+    refreshCardHeart(path, fav);
+  }
+
+  async function flushFav(path) {
+    const q = favQueue.get(path);
+    if (!q || q.running) return;
+    q.running = true;
+    const want = q.want;
+    try {
+      await post('/api/favorite', { path, action: want ? 'add' : 'remove' });
+      if (q.want !== want) { q.running = false; flushFav(path); return; }
+      favQueue.delete(path);
+    } catch (e) {
+      if (q.want !== want) { q.running = false; flushFav(path); return; }
+      favQueue.delete(path);
+      setItemFav(path, !want);            // 失败回滚到点击前的状态
+      toast('操作失败：' + e.message, true);
+    }
+  }
+
+  function toggleFavorite() {
     const item = state.viewer.items[state.viewer.index];
     if (!item) return;
-    const btn = $('#vFav');
-    if (btn.classList.contains('is-busy')) return;
-    btn.classList.add('is-busy');
-    try {
-      const action = item.fav ? 'remove' : 'add';
-      await post('/api/favorite', { path: item.path, action });
-      item.fav = !item.fav;
-      // 同步所有副本
-      Object.keys(state.feeds).forEach(k => {
-        state.feeds[k].items.forEach(it => { if (it.path === item.path) it.fav = item.fav; });
-      });
-      if (state.folder.data) {
-        (state.folder.data.files || []).forEach(it => { if (it.path === item.path) it.fav = item.fav; });
-      }
-      updateFavButton(item.fav);
-      refreshCardHeart(item.path, item.fav);
-      toast(item.fav ? '已加入「我的收藏」文件夹' : '已取消收藏');
-    } catch (e) {
-      toast('操作失败：' + e.message, true);
-    } finally {
-      btn.classList.remove('is-busy');
-    }
+    const want = !item.fav;
+    setItemFav(item.path, want);          // 先反馈，再同步
+    const q = favQueue.get(item.path) || { want, running: false };
+    q.want = want;
+    favQueue.set(item.path, q);
+    flushFav(item.path);
+    toast(want ? '已加入「我的收藏」文件夹' : '已取消收藏');
   }
   $('#vFav').addEventListener('click', toggleFavorite);
   // 功能互换后：「超清」= 应用内加载原图（可放大看像素）；「原图」= 新窗口按原始分辨率打开
