@@ -1306,7 +1306,7 @@
   });
 
   const PREVIEW_ZOOM = 8;      // 预览图最大放大倍率
-  const FULL_ZOOM = 16;        // 原图最大放大倍率
+  const FULL_ZOOM = 32;        // 原图最大放大倍率（width 缩放后可以放心到 1:1）
   let fullState = { path: null, loading: false, loaded: false, failed: false, progress: 0 };
   let lastFullPath = null;        // 上一次渲染的图片，用于判断何时释放原图 blob
 
@@ -1317,17 +1317,17 @@
     return 2560;
   }
 
-  /** 放大上限：至少 6×，最多 16×，但不会超过图像自身像素密度的 3 倍（再放大只会更糊） */
+  /** 放大上限：至少 6×，最多 FULL_ZOOM；width 缩放无插值损失，直接放到 1:1 像素比例 */
   function zoomMaxFor() {
     const nat = nativeRatio();
     if (!isFinite(nat) || nat <= 0) return PREVIEW_ZOOM;
-    return clamp(nat * 3, 6, FULL_ZOOM);
+    return clamp(nat, 6, FULL_ZOOM);
   }
 
   /** 当前这张图「1 图像像素 = 1 CSS 像素」所需的缩放倍率 */
   function nativeRatio() {
     const nat = vImage.naturalWidth;
-    const disp = vImage.offsetWidth || 0;
+    const disp = baseW || vImage.offsetWidth || 0;
     if (!nat || !disp) return 1;
     return nat / disp;
   }
@@ -1491,7 +1491,7 @@
           updateOneButton();
           settle(true);
           if (!silent) {
-            toast('已载入原图 ' + img.naturalWidth + '×' + img.naturalHeight + '，可放大到 16×');
+            toast('已载入原图 ' + img.naturalWidth + '×' + img.naturalHeight + '，可放大到 1:1');
             // 用户是主动想看细节的：把画面推近一些，让清晰度变化立刻可见
             if (wasLowZoom) {
               setTimeout(() => {
@@ -1639,6 +1639,9 @@
 
   /* ---------------- 大图缩放（滚轮 / 捏合 / 双击 / 拖动） ---------------- */
   const zoom = { s: 1, x: 0, y: 0 };
+  // 1× 时图片在舞台里的实际显示尺寸。放大改为直接调宽高（不再用 transform scale），
+  // 这样浏览器按目标尺寸光栅化，任何倍率都清晰；transform 只承担平移。
+  let baseW = 0, baseH = 0;
 
   function canZoom() {
     if (!state.viewer.open) return false;
@@ -1646,22 +1649,38 @@
     return !!it && it.kind === 'image';
   }
   function applyZoom(animate) {
-    vImage.style.transition = animate ? 'transform .22s cubic-bezier(.22,.68,.28,1)' : 'none';
-    vImage.style.transform = zoom.s === 1
-      ? ''
-      : 'translate3d(' + zoom.x + 'px,' + zoom.y + 'px,0) scale(' + zoom.s + ')';
-    vImage.classList.toggle('is-zoomed', zoom.s > 1.01);
+    const z = zoom.s;
+    if (!baseW) {
+      baseW = vImage.offsetWidth || 0;
+      baseH = vImage.offsetHeight || 0;
+    }
+    if (z <= 1.001 || !baseW) {
+      vImage.style.maxWidth = '';
+      vImage.style.maxHeight = '';
+      vImage.style.width = '';
+      vImage.style.height = '';
+      vImage.style.transform = '';
+    } else {
+      vImage.style.maxWidth = 'none';
+      vImage.style.maxHeight = 'none';
+      vImage.style.width = Math.round(baseW * z) + 'px';
+      vImage.style.height = Math.round(baseH * z) + 'px';
+      vImage.style.transform = 'translate3d(' + zoom.x + 'px,' + zoom.y + 'px,0)';
+    }
+    vImage.classList.toggle('is-zoomed', z > 1.01);
     updateOneButton();
     // 放大到超过预览图自身的像素密度时，自动换成原图，继续放大才不会糊
-    if (zoom.s > 1.01) maybeAutoUpgrade();
+    if (z > 1.01) maybeAutoUpgrade();
   }
   function resetZoom(animate) {
     zoom.s = 1; zoom.x = 0; zoom.y = 0;
     applyZoom(animate);
   }
   function clampZoomPan() {
-    const maxX = Math.max(0, (zoom.s - 1) * vImage.offsetWidth / 2);
-    const maxY = Math.max(0, (zoom.s - 1) * vImage.offsetHeight / 2);
+    const fw = (vFrame ? vFrame.clientWidth : vStage.clientWidth) || 0;
+    const fh = (vFrame ? vFrame.clientHeight : vStage.clientHeight) || 0;
+    const maxX = Math.max(0, (baseW * zoom.s - fw) / 2);
+    const maxY = Math.max(0, (baseH * zoom.s - fh) / 2);
     zoom.x = clamp(zoom.x, -maxX, maxX);
     zoom.y = clamp(zoom.y, -maxY, maxY);
   }
@@ -1845,6 +1864,14 @@
     vVideo.load();
   }
 
+  // 记录 1× 时图片的实际显示尺寸，作为放大基准
+  function captureBase() {
+    if (zoom.s <= 1.001 && vImage.offsetWidth) {
+      baseW = vImage.offsetWidth;
+      baseH = vImage.offsetHeight;
+    }
+  }
+
   function renderViewer() {
     const v = state.viewer;
     const items = v.items;
@@ -1858,6 +1885,7 @@
     $('#vNext').disabled = v.index >= items.length - 1;
 
     updateFavButton(!!item.fav);
+    baseW = 0; baseH = 0;               // 换图后基准尺寸要重新量
     resetZoom(false);
     if (lastFullPath && lastFullPath !== item.path) revokeFullBlob();
     lastFullPath = item.path;
@@ -1884,6 +1912,7 @@
         vImage.onload = () => {
           if (token !== swapToken) return;
           vImage.classList.add('is-shown');
+          captureBase();
           updateOneButton();
         };
       } else {
@@ -1894,6 +1923,7 @@
         vImage.onload = () => {
           if (token !== swapToken) return;
           vImage.classList.add('is-shown');
+          captureBase();
           updateOneButton();
         };
         // 原图本身就不比预览大（小图/截图）时，直接视作已加载，避免白跑一次请求
