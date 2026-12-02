@@ -265,7 +265,6 @@
   }
 
   /* ---------------- 状态 ---------------- */
-  let ultraOpen = false;      // 应用内超清层是否打开（提前声明，供各函数安全引用）
   let viewerHistory = false;  // 大图是否已压入历史条目（用于拦截系统返回键）
   let ignorePop = 0;          // 主动 back() 时忽略随之而来的 popstate
   const sel = { on: false, items: new Map() };   // 多选状态：path -> {name, kind, isDir}
@@ -1308,7 +1307,8 @@
 
   const PREVIEW_ZOOM = 8;      // 预览图最大放大倍率
   const FULL_ZOOM = 16;        // 原图最大放大倍率
-  let fullState = { path: null, loading: false, loaded: false, failed: false };
+  let fullState = { path: null, loading: false, loaded: false, failed: false, progress: 0 };
+  let lastFullPath = null;        // 上一次渲染的图片，用于判断何时释放原图 blob
 
   function previewWidth() {
     const w = window.innerWidth || 1440;
@@ -1381,16 +1381,20 @@
   }
 
   function updateOrigButton(item) {
-    const btn = $('#vUltra');
+    const btn = $('#vOrig');
     if (!btn) return;
     if (!item || item.kind !== 'image') { btn.hidden = true; return; }
     btn.hidden = false;
     const same = fullState.path === item.path;
     const loaded = same && fullState.loaded;
     const loading = same && fullState.loading;
+    const pct = loading ? (fullState.progress || 0) : 0;
     btn.classList.toggle('is-on', loaded);
-    btn.classList.toggle('is-busy', loading);
-    btn.querySelector('span').textContent = loaded ? '超清 ✓' : (loading ? '加载中' : '超清');
+    btn.classList.toggle('is-loading', loading);
+    btn.querySelector('.dock-label').textContent =
+      loaded ? '原图 ✓' : (loading ? (pct > 0 ? Math.round(pct * 100) + '%' : '加载中') : '原图');
+    const bar = btn.querySelector('.dock-bar-fill');
+    if (bar) bar.style.width = (loading && pct > 0) ? Math.round(pct * 100) + '%' : '0%';
   }
 
   function updateOneButton() {
@@ -1402,6 +1406,23 @@
     if (!show) return;
     const nat = nativeRatio();
     btn.classList.toggle('is-on', zoom.s >= nat * 0.96 && nat > 1.01);
+  }
+
+  // 原图以 blob 方式加载，才能读到下载进度；保留最近一个，替换时释放
+  const fullBlob = { url: null };
+  function revokeFullBlob() {
+    if (fullBlob.url) {
+      URL.revokeObjectURL(fullBlob.url);
+      fullBlob.url = null;
+    }
+  }
+
+  /** 文件小于 1000KB 且像素不超过 2400 万：直接用原图当预览，省掉一次预览请求 */
+  function isDirectOriginal(item) {
+    if (!item || item.kind !== 'image') return false;
+    const sizeOk = item.size && item.size < 1000 * 1024;
+    const px = (item.w || 0) * (item.h || 0);
+    return !!sizeOk && px > 0 && px <= 24e6;
   }
 
   /**
@@ -1423,43 +1444,79 @@
     updateOrigButton(item);
     const token = swapToken;
 
+    const url = fileUrl(item.path) + '&v=' + (item.mtime || 0);
+
     return new Promise(resolve => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, true);
+      xhr.responseType = 'blob';
+
+      // 用已下载字节 / 总字节算进度，显示在「原图」按钮下方
+      xhr.onprogress = ev => {
+        if (token !== swapToken || !fullState.loading) return;
+        const total = ev.lengthComputable ? ev.total : (item.size || 0);
+        if (total > 0) {
+          fullState.progress = Math.min(1, ev.loaded / total);
+          updateOrigButton(item);
+        }
+      };
+
+      const settle = ok => {
         if (token !== swapToken) { resolve(false); return; }
         fullState.loading = false;
-        fullState.loaded = true;
-        vImage.src = img.src;
-        vImage.classList.add('is-shown');
+        fullState.loaded = ok;
+        fullState.failed = !ok;
+        if (ok) fullState.progress = 1;
         updateOrigButton(item);
         updateMeta(item);
-        updateOneButton();
-        if (!silent) {
-          toast('已载入原图 ' + img.naturalWidth + '×' + img.naturalHeight + '，可放大到 16×');
-          // 用户是主动想看细节的：把画面推近一些，让清晰度变化立刻可见
-          if (wasLowZoom) {
-            setTimeout(() => {
-              if (token !== swapToken) return;
-              zoom.s = 2;
-              zoom.x = 0;
-              zoom.y = 0;
-              clampZoomPan();
-              applyZoom(true);
-            }, 80);
-          }
-        }
-        resolve(true);
+        resolve(ok);
       };
-      img.onerror = () => {
+
+      xhr.onload = () => {
         if (token !== swapToken) { resolve(false); return; }
-        fullState.loading = false;
-        fullState.failed = true;
-        updateOrigButton(item);
-        if (!silent) toast('原图加载失败，可重试或检查文件权限', true);
-        resolve(false);
+        if (xhr.status < 200 || xhr.status >= 300 || !xhr.response) {
+          if (!silent) toast('原图加载失败，可重试或检查文件权限', true);
+          settle(false);
+          return;
+        }
+        const objUrl = URL.createObjectURL(xhr.response);
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => {
+          if (token !== swapToken) { URL.revokeObjectURL(objUrl); resolve(false); return; }
+          revokeFullBlob();
+          fullBlob.url = objUrl;
+          vImage.src = objUrl;
+          vImage.classList.add('is-shown');
+          updateOneButton();
+          settle(true);
+          if (!silent) {
+            toast('已载入原图 ' + img.naturalWidth + '×' + img.naturalHeight + '，可放大到 16×');
+            // 用户是主动想看细节的：把画面推近一些，让清晰度变化立刻可见
+            if (wasLowZoom) {
+              setTimeout(() => {
+                if (token !== swapToken) return;
+                zoom.s = 2;
+                zoom.x = 0;
+                zoom.y = 0;
+                clampZoomPan();
+                applyZoom(true);
+              }, 80);
+            }
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          if (!silent) toast('原图解析失败', true);
+          settle(false);
+        };
+        img.src = objUrl;
       };
-      img.src = fileUrl(item.path) + '&v=' + (item.mtime || 0);
+      xhr.onerror = () => {
+        if (!silent) toast('原图加载失败，网络异常', true);
+        settle(false);
+      };
+      xhr.send();
     });
   }
 
@@ -1533,7 +1590,6 @@
     if (!state.viewer.open) return;
     const backY = state.viewer.scrollY || 0;
     state.viewer.open = false;
-    if (typeof closeUltra === 'function') closeUltra();
     viewer.classList.remove('is-open');
     viewer.setAttribute('aria-hidden', 'true');
     document.body.style.overflow = '';
@@ -1541,6 +1597,8 @@
     stopVideo();
     resetZoom(false);
     resetSlide();
+    revokeFullBlob();
+    lastFullPath = null;
     // 关闭遮罩后把页面滚回打开前的位置，避免回到列表顶部
     if (backY > 0) {
       window.scrollTo({ top: backY, behavior: 'auto' });
@@ -1575,7 +1633,6 @@
 
   window.addEventListener('popstate', () => {
     if (ignorePop > 0) { ignorePop--; return; }
-    if (ultraOpen) { closeUltra(); rearmViewerHistory(); return; }
     if (state.viewer.open && state.viewer.sheet) { closeSheet(); rearmViewerHistory(); return; }
     if (state.viewer.open) { closeViewer(true); return; }
   });
@@ -1676,6 +1733,7 @@
     });
     // 已在最高档：一次双击直接回到原始倍率，不再逐级退回
     if (idx >= maxIdx) { resetZoom(true); return; }
+    loadOriginal(true);                    // 双击即取原图，放大后能看清细节
     zoomTo(px, py, ladder[idx + 1], true);
   }
 
@@ -1685,6 +1743,7 @@
     e.preventDefault();
     const factor = Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0018));
     zoomAt(e.clientX, e.clientY, factor, false);
+    if (zoom.s > 1.01) loadOriginal(true);   // 滚轮放大即取原图
   }, { passive: false });
 
   // 触摸双击已经处理过的短时间内，忽略浏览器合成的 dblclick，
@@ -1743,6 +1802,7 @@
       const d = dist2(a, b);
       if (pinch.d > 0) zoomAt((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2, d / pinch.d, false);
       pinch.d = d;
+      if (zoom.s > 1.01) loadOriginal(true);   // 捏合放大即取原图
       e.preventDefault();
     } else if (panTouch && e.touches.length === 1) {
       const t = e.touches[0];
@@ -1799,6 +1859,8 @@
 
     updateFavButton(!!item.fav);
     resetZoom(false);
+    if (lastFullPath && lastFullPath !== item.path) revokeFullBlob();
+    lastFullPath = item.path;
 
     const token = ++swapToken;
     fullState = { path: null, loading: false, loaded: false, failed: false };
@@ -1813,20 +1875,33 @@
     } else {
       stopVideo();
       vVideo.classList.remove('is-shown');
-      // 先上高清预览（1920/2560），秒开；放大超过预览分辨率时自动换原图，也可手动点「原图」
-      const preview = thumbUrl(item.path, previewWidth(), item.mtime);
-      vImage.classList.remove('is-shown');
-      vImage.src = preview;
-      vImage.onload = () => {
-        if (token !== swapToken) return;
-        vImage.classList.add('is-shown');
-        updateOneButton();
-      };
-      // 原图本身就不比预览大（小图/截图）时，直接视作已加载，避免白跑一次请求
-      if (item.w && item.w <= previewWidth() + 8) {
-        fullState = { path: item.path, loading: false, loaded: true, failed: false };
-        updateOrigButton(item);
-        updateMeta(item);
+      const prevW = previewWidth();
+      if (isDirectOriginal(item)) {
+        // 小文件、像素也不高：直接用原图，省掉预览这一次往返
+        fullState = { path: item.path, loading: false, loaded: true, failed: false, progress: 1 };
+        vImage.classList.remove('is-shown');
+        vImage.src = fileUrl(item.path) + '&v=' + (item.mtime || 0);
+        vImage.onload = () => {
+          if (token !== swapToken) return;
+          vImage.classList.add('is-shown');
+          updateOneButton();
+        };
+      } else {
+        // 先上高清预览（1920/2560）秒开；原图等用户点「原图」、双击、滚轮或捏合时才加载
+        const preview = thumbUrl(item.path, prevW, item.mtime);
+        vImage.classList.remove('is-shown');
+        vImage.src = preview;
+        vImage.onload = () => {
+          if (token !== swapToken) return;
+          vImage.classList.add('is-shown');
+          updateOneButton();
+        };
+        // 原图本身就不比预览大（小图/截图）时，直接视作已加载，避免白跑一次请求
+        if (item.w && item.w <= prevW + 8) {
+          fullState = { path: item.path, loading: false, loaded: true, failed: false, progress: 1 };
+          updateOrigButton(item);
+          updateMeta(item);
+        }
       }
     }
     updateOrigButton(item);
@@ -1875,7 +1950,6 @@
   }
 
   function go(delta) {
-    if (ultraOpen) return;                       // 超清层打开时不切图
     const v = state.viewer;
     const next = v.index + delta;
     if (next < 0 || next >= v.items.length) { slideFrame(0, 200); return; }
@@ -1915,7 +1989,14 @@
   $('#vClose').addEventListener('click', () => closeViewer());
   vStage.addEventListener('click', e => {
     if (Date.now() - swipeEndAt < 350) return;   // 刚滑完手，别把这次松手当成点击
-    if (e.target === vStage) closeViewer();
+    const item = state.viewer.items[state.viewer.index];
+    if (!item) return;
+    const el = item.kind === 'video' ? vVideo : vImage;
+    const r = el.getBoundingClientRect();
+    const onMedia = r.width > 0 && r.height > 0 &&
+      e.clientX >= r.left && e.clientX <= r.right &&
+      e.clientY >= r.top && e.clientY <= r.bottom;
+    if (!onMedia) closeViewer();                 // 点画面之外的空白处直接退出
   });
 
   /* 键盘 */
@@ -1925,17 +2006,10 @@
       return;
     }
     if (!state.viewer.open) return;
-    // 超清层打开时，键盘操作只服务这一层：Esc 先退层，方向键/0 交给它自己
-    if (ultraOpen) {
-      if (e.key === 'Escape') { closeUltra(); e.preventDefault(); }
-      else if (e.key === '0') { ultraReset(); }
-      return;
-    }
     if (e.key === 'Escape') { if (state.viewer.sheet) closeSheet(); else closeViewer(); }
     else if (e.key === 'ArrowLeft') go(-1);
     else if (e.key === 'ArrowRight') go(1);
     else if (e.key === 'i' || e.key === 'I') toggleSheet();
-    else if (e.key === 'o' || e.key === 'O') openUltra();
     else if (e.key === '1') zoomToNative();
     else if (e.key === 'u' || e.key === 'U') loadOriginal(false);
     else if (e.key === '0') resetZoom(true);
@@ -2034,183 +2108,10 @@
   }
   $('#vFav').addEventListener('click', toggleFavorite);
   // 功能互换后：「超清」= 应用内加载原图（可放大看像素）；「原图」= 新窗口按原始分辨率打开
-  $('#vUltra').addEventListener('click', () => loadOriginal(false));
   $('#vOne').addEventListener('click', zoomToNative);
 
-  /* ---------------- 超清层（应用内，绝不发生页面跳转） ---------------- */
-  // 早先用独立 ultra.html 页面 + window.open，在飞牛自带 WebView 里返回会跳回主页重载。
-  // 改为在同页面叠一个全屏层：点「原图」只是显示它，返回只是隐藏它，物理上不存在导航。
-  const ultraLayer = $('#ultraLayer');
-  const ultraStage = $('#ultraStage');
-  const ultraImg = $('#ultraImg');
-  const ultraZoom = { s: 1, x: 0, y: 0 };
-  const ULTRA_MAX = 16;
-
-  function ultraApply() {
-    ultraImg.style.transform = ultraZoom.s === 1
-      ? ''
-      : 'translate3d(' + ultraZoom.x + 'px,' + ultraZoom.y + 'px,0) scale(' + ultraZoom.s + ')';
-    ultraStage.style.cursor = ultraZoom.s > 1.01 ? 'grab' : 'zoom-in';
-  }
-  function ultraClamp() {
-    const maxX = Math.max(0, (ultraZoom.s - 1) * ultraImg.offsetWidth / 2);
-    const maxY = Math.max(0, (ultraZoom.s - 1) * ultraImg.offsetHeight / 2);
-    ultraZoom.x = Math.min(maxX, Math.max(-maxX, ultraZoom.x));
-    ultraZoom.y = Math.min(maxY, Math.max(-maxY, ultraZoom.y));
-  }
-  function ultraZoomAt(px, py, factor) {
-    const next = Math.min(ULTRA_MAX, Math.max(1, ultraZoom.s * factor));
-    if (Math.abs(next - ultraZoom.s) < 0.0005) return;
-    if (next <= 1.001) { ultraZoom.s = 1; ultraZoom.x = 0; ultraZoom.y = 0; ultraApply(); return; }
-    const r = ultraImg.getBoundingClientRect();
-    const bcx = r.left + r.width / 2 - ultraZoom.x;
-    const bcy = r.top + r.height / 2 - ultraZoom.y;
-    const dx = (px - bcx - ultraZoom.x) / ultraZoom.s;
-    const dy = (py - bcy - ultraZoom.y) / ultraZoom.s;
-    ultraZoom.s = next;
-    ultraZoom.x = px - bcx - dx * ultraZoom.s;
-    ultraZoom.y = py - bcy - dy * ultraZoom.s;
-    ultraClamp();
-    ultraApply();
-  }
-  function ultraReset() {
-    ultraZoom.s = 1; ultraZoom.x = 0; ultraZoom.y = 0;
-    ultraApply();
-  }
-
-  function openUltra() {
-    const item = state.viewer.items[state.viewer.index];
-    if (!item) return;
-    ultraOpen = true;
-    ultraLayer.hidden = false;
-    ultraLayer.setAttribute('aria-hidden', 'false');
-    ultraReset();
-    $('#ultraName').textContent = item.name || '';
-    $('#ultraMeta').textContent = '正在加载原图…';
-    const hint = $('#ultraHint');
-    hint.classList.remove('gone');
-    clearTimeout(hint._t);
-    hint._t = setTimeout(() => hint.classList.add('gone'), 3200);
-    ultraImg.onload = () => {
-      $('#ultraMeta').textContent = ultraImg.naturalWidth + ' × ' + ultraImg.naturalHeight +
-        '  ·  原图  ·  ' + Math.round(ultraImg.naturalWidth / (ultraImg.offsetWidth || 1) * 10) / 10 + '× 可放大';
-      ultraReset();
-    };
-    ultraImg.onerror = () => { $('#ultraMeta').textContent = '原图加载失败，可能文件已被移动或没有读取权限'; };
-    ultraImg.src = BASE + '/api/file?path=' + encodeURIComponent(item.path) + '&inline=1';
-    // 触发过渡（先 display 再切 class）
-    requestAnimationFrame(() => ultraLayer.classList.add('is-open'));
-  }
-
-  function closeUltra() {
-    if (!ultraOpen) return;
-    ultraOpen = false;
-    ultraLayer.classList.remove('is-open');
-    ultraLayer.setAttribute('aria-hidden', 'true');
-    setTimeout(() => {
-      if (ultraOpen) return;
-      ultraLayer.hidden = true;
-      ultraImg.removeAttribute('src');   // 释放大图内存
-      ultraReset();
-    }, 240);
-  }
-
-  $('#ultraBack').addEventListener('click', closeUltra);
-
-  // 下载原图：用 download=1 让服务端返回 Content-Disposition: attachment
-  $('#ultraDl').addEventListener('click', async () => {
-    const item = state.viewer.items[state.viewer.index];
-    if (!item) return;
-    const btn = $('#ultraDl');
-    btn.classList.add('is-busy');
-    const url = BASE + '/api/file?path=' + encodeURIComponent(item.path) + '&download=1';
-    try {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = item.name || '';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      toast('开始下载：' + (item.name || '原图'));
-    } catch (e) {
-      toast('下载失败：' + e.message, true);
-    } finally {
-      setTimeout(() => btn.classList.remove('is-busy'), 1200);
-    }
-  });
-
-  ultraStage.addEventListener('wheel', e => {
-    if (!ultraOpen) return;
-    e.preventDefault();
-    ultraZoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0018)));
-  }, { passive: false });
-
-  ultraStage.addEventListener('dblclick', e => {
-    if (!ultraOpen) return;
-    e.preventDefault();
-    if (ultraZoom.s > 1.05) { ultraZoom.s = 1; ultraZoom.x = 0; ultraZoom.y = 0; ultraApply(); }
-    else ultraZoomAt(e.clientX, e.clientY, 2.6);
-  });
-
-  // 桌面端拖动：Pointer Events + setPointerCapture（鼠标移出元素也能持续追踪）
-  let ultraDrag = null, ultraDragId = null;
-  ultraStage.addEventListener('pointerdown', e => {
-    if (!ultraOpen || e.pointerType !== 'mouse' || e.button !== 0) return;
-    if (ultraZoom.s <= 1.01) return;
-    ultraDrag = { x: e.clientX, y: e.clientY, ox: ultraZoom.x, oy: ultraZoom.y };
-    ultraDragId = e.pointerId;
-    ultraStage.classList.add('dragging');
-    e.preventDefault();
-    try { ultraStage.setPointerCapture(e.pointerId); } catch (err) {}
-  });
-  ultraStage.addEventListener('pointermove', e => {
-    if (!ultraDrag || ultraDragId !== e.pointerId) return;
-    ultraZoom.x = ultraDrag.ox + (e.clientX - ultraDrag.x);
-    ultraZoom.y = ultraDrag.oy + (e.clientY - ultraDrag.y);
-    ultraClamp(); ultraApply();
-  });
-  const ultraEndDrag = e => {
-    if (!ultraDrag || (e && ultraDragId !== e.pointerId)) return;
-    ultraDrag = null; ultraDragId = null;
-    ultraStage.classList.remove('dragging');
-  };
-  ultraStage.addEventListener('pointerup', ultraEndDrag);
-  ultraStage.addEventListener('pointercancel', ultraEndDrag);
-
-  // 触屏：双指捏合缩放、单指拖动平移
-  let ultraPinch = null, ultraPanT = null;
-  const uDist = (a, b) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
-  ultraStage.addEventListener('touchstart', e => {
-    if (!ultraOpen) return;
-    if (e.touches.length === 2) {
-      ultraPinch = { d: uDist(e.touches[0], e.touches[1]) };
-      ultraPanT = null;
-    } else if (e.touches.length === 1 && ultraZoom.s > 1.01) {
-      ultraPanT = { x: e.touches[0].clientX, y: e.touches[0].clientY, ox: ultraZoom.x, oy: ultraZoom.y };
-    }
-  }, { passive: true });
-  ultraStage.addEventListener('touchmove', e => {
-    if (!ultraOpen) return;
-    if (ultraPinch && e.touches.length === 2) {
-      const a = e.touches[0], b = e.touches[1];
-      const d = uDist(a, b);
-      if (ultraPinch.d > 0) ultraZoomAt((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2, d / ultraPinch.d);
-      ultraPinch.d = d;
-      e.preventDefault();
-    } else if (ultraPanT && e.touches.length === 1) {
-      const t = e.touches[0];
-      ultraZoom.x = ultraPanT.ox + (t.clientX - ultraPanT.x);
-      ultraZoom.y = ultraPanT.oy + (t.clientY - ultraPanT.y);
-      ultraClamp(); ultraApply();
-      e.preventDefault();
-    }
-  }, { passive: false });
-  ultraStage.addEventListener('touchend', e => {
-    if (e.touches.length < 2) ultraPinch = null;
-    if (e.touches.length === 0) ultraPanT = null;
-  }, { passive: true });
-
-  $('#vOrig').addEventListener('click', openUltra);
+  // 「原图」按钮：在预览内加载原始文件（原「超清」入口已并入这里）
+  $('#vOrig').addEventListener('click', () => loadOriginal(false));
 
   // 左上角的文件夹路径：点一下跳到文件夹视图（与详情页的跳转一致）
   $('#vPath').addEventListener('click', () => {

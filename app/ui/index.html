@@ -241,20 +241,14 @@
   </button>
 
   <div class="viewer-dock" id="viewerDock">
-    <button class="dock-action" id="vUltra" title="在应用内加载原始文件，可放大到 100% 看像素">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.4l-1.9-5.6L4.5 10.9 10.1 9z"/>
-        <path d="M18.5 16.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>
-      </svg>
-      <span>超清</span>
-    </button>
-    <button class="dock-action" id="vOrig" title="在浏览器新标签页按原始分辨率打开原图">
+    <button class="dock-action" id="vOrig" title="加载原始文件，可放大查看像素细节">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8"/><path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8"/>
         <path d="M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16"/><path d="M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16"/>
         <circle cx="12" cy="12" r="2.6"/>
       </svg>
-      <span>原图</span>
+      <span class="dock-label">原图</span>
+      <span class="dock-bar"><span class="dock-bar-fill" id="vOrigBar"></span></span>
     </button>
     <button class="dock-action" id="vFav">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -285,28 +279,6 @@
       </button>
     </div>
     <div class="sheet-body" id="sheetBody"></div>
-  </div>
-
-  <!-- 超清层：叠在大图之上，纯应用内显示，不发生任何页面跳转/导航 -->
-  <div class="ultra-layer" id="ultraLayer" hidden aria-hidden="true">
-    <div class="ultra-bar">
-      <button class="ultra-back" id="ultraBack" aria-label="返回大图预览" title="返回">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
-      </button>
-      <div class="ultra-title">
-        <b id="ultraName">—</b>
-        <span id="ultraMeta"></span>
-      </div>
-      <button class="ultra-dl" id="ultraDl" aria-label="下载原图" title="下载原图">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 4v11"/><path d="M7.5 10.5 12 15l4.5-4.5"/><path d="M4.5 18.5h15"/>
-        </svg>
-      </button>
-    </div>
-    <div class="ultra-stage" id="ultraStage">
-      <img id="ultraImg" alt="" draggable="false">
-    </div>
-    <div class="ultra-hint" id="ultraHint">双击 / 滚轮 / 双指可缩放，拖动可平移</div>
   </div>
 </div>
 

@@ -1349,129 +1349,36 @@ html[data-theme="light"] .btn.primary {
 .viewer-path:active { transform: scale(.985); }
 .viewer-path span { text-decoration: underline dotted rgba(255, 255, 255, .25); text-underline-offset: 3px; }
 
-/* ============ 超清层（应用内，不导航） ============ */
-.ultra-layer {
-  position: absolute;
-  inset: 0;
-  z-index: 30;
-  background: #08090c;
-  display: flex;
-  flex-direction: column;
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity .22s var(--ease), visibility .22s;
-}
-.ultra-layer.is-open { opacity: 1; visibility: visible; }
-.ultra-layer[hidden] { display: none !important; }
 
-.ultra-bar {
-  position: absolute;
-  top: 0; left: 0; right: 0;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: calc(10px + env(safe-area-inset-top)) 14px 14px;
-  background: linear-gradient(180deg, rgba(8,9,12,.92), rgba(8,9,12,.55) 62%, transparent);
-  pointer-events: none;
-}
-.ultra-bar > * { pointer-events: auto; }
-.ultra-back {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  border-radius: 12px;
-  border: 1px solid rgba(255,255,255,.14);
-  background: rgba(255,255,255,.1);
-  color: #fff;
-  cursor: pointer;
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-.ultra-back:active { transform: scale(.97); }
-.ultra-back svg { width: 19px; height: 19px; }
-.ultra-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 2px;
-}
-.ultra-title b {
-  font-size: 13px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ultra-title span {
-  font-size: 11px;
-  color: rgba(255,255,255,.52);
-  font-variant-numeric: tabular-nums;
-}
-.ultra-dl {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  border-radius: 12px;
-  border: 1px solid rgba(255,255,255,.14);
-  background: rgba(255,255,255,.1);
-  color: #fff;
-  cursor: pointer;
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-}
-.ultra-dl:active { transform: scale(.97); }
-.ultra-dl svg { width: 19px; height: 19px; }
-.ultra-dl.is-busy { opacity: .55; pointer-events: none; }
-
-.ultra-stage {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  touch-action: none;
-  overflow: hidden;
-  cursor: zoom-in;
-}
-.ultra-stage.dragging { cursor: grabbing; }
-.ultra-stage img {
-  max-width: 100%;
-  max-height: 100%;
-  min-width: 0;
-  min-height: 0;      /* grid item 上不加这个，max-height:100% 不生效，竖图会溢出被裁 */
-  object-fit: contain;
-  transform-origin: 50% 50%;
-  will-change: transform;
-  user-select: none;
-  -webkit-user-drag: none;
-}
-.ultra-hint {
+/* 「原图」按钮：加载时在图标下方显示细进度条 */
+.dock-action { position: relative; }
+.dock-label { display: block; line-height: 1.2; }
+.dock-bar {
   position: absolute;
   left: 50%;
-  bottom: calc(18px + env(safe-area-inset-bottom));
-  transform: translateX(-50%);
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(20,23,30,.72);
-  border: 1px solid rgba(255,255,255,.08);
-  color: rgba(255,255,255,.6);
-  font-size: 11.5px;
-  white-space: nowrap;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  transition: opacity .4s;
-  z-index: 5;
-  pointer-events: none;
+  bottom: 3px;
+  width: 34px;
+  height: 2px;
+  margin-left: -17px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .12);
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity .18s var(--ease);
 }
-.ultra-hint.gone { opacity: 0; }
+.dock-action.is-loading .dock-bar { opacity: 1; }
+.dock-bar-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 2px;
+  background: linear-gradient(90deg, rgba(126, 155, 255, .9), rgba(150, 200, 255, .95));
+  transition: width .18s linear;
+}
+#vOrig.is-on { color: var(--accent); }
+#vOrig.is-loading { color: var(--accent); }
+#vOrig.is-loading svg { animation: orig-pulse 1.2s ease-in-out infinite; }
+@keyframes orig-pulse { 0%,100% { opacity: .55; } 50% { opacity: 1; } }
 
 /* ============ 文件夹排序 ============ */
 .sort-wrap { position: relative; flex: 0 0 auto; }

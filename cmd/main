@@ -69,7 +69,9 @@ start_process() {
 
     rm -f "${SOCK_FILE}"
 
-    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
+    # 固定端口：飞牛会注入 TRIM_SERVICE_PORT，未注入时用 manifest 里声明的 8897
+    PORT="${TRIM_SERVICE_PORT:-8897}"
+    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --port \"${PORT}\" --host \"::\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
 
     if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME}" ] && command -v runuser >/dev/null 2>&1; then
         CMD="runuser -u ${TRIM_USERNAME} -- ${PY} ${ARGS}"

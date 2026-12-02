@@ -2643,8 +2643,17 @@ class Handler(BaseHTTPRequestHandler):
 # --------------------------------------------------------------------------
 
 class ThreadingHTTPServer6(ThreadingHTTPServer):
+    """监听 IPv6 并接受 IPv4 连接（双栈），固定端口对外访问需要它。"""
     daemon_threads = True
     allow_reuse_address = True
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            pass          # 系统不支持双栈时退回纯 IPv6
+        super().server_bind()
 
     def handle_error(self, request, client_address):
         if DEBUG:
@@ -2921,6 +2930,7 @@ def main():
     thumbs.prune_async()     # 启动时先做一次轻量巡检，不阻塞首屏
     lib.warmup()
 
+    tcp_srv = None
     if args.socket:
         srv = UnixHTTPServer(args.socket, Handler)
         try:
@@ -2928,10 +2938,23 @@ def main():
         except OSError:
             pass
         log("listening on unix socket %s (prefix=%s)" % (args.socket, Handler.base_prefix))
+
+        # 固定端口：桌面图标在新标签页直接打开 http://<NAS>:<port>/，前缀为空
+        if args.port:
+            class TcpHandler(Handler):
+                pass
+
+            TcpHandler.base_prefix = ""
+            host = args.host if ":" in str(args.host) else "::"
+            tcp_srv = ThreadingHTTPServer6((host, int(args.port)), TcpHandler)
+            threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
+            log("listening on http://%s:%s (prefix=)" % (host, args.port))
     else:
         port = args.port or 8787
-        srv = ThreadingHTTPServer6((args.host, port), Handler)
-        log("listening on http://%s:%d (prefix=%s)" % (args.host, port, Handler.base_prefix))
+        host = args.host
+        server_cls = ThreadingHTTPServer6 if ":" in str(host) else ThreadingHTTPServer
+        srv = server_cls((host, port), Handler)
+        log("listening on http://%s:%d (prefix=%s)" % (host, port, Handler.base_prefix))
 
     try:
         srv.serve_forever()
@@ -2939,6 +2962,12 @@ def main():
         pass
     finally:
         srv.server_close()
+        if tcp_srv is not None:
+            try:
+                tcp_srv.shutdown()
+                tcp_srv.server_close()
+            except Exception:
+                pass
         if args.socket and os.path.exists(args.socket):
             try:
                 os.unlink(args.socket)
