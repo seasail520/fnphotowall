@@ -71,7 +71,7 @@ start_process() {
 
     # 固定端口：飞牛会注入 TRIM_SERVICE_PORT，未注入时用 manifest 里声明的 8897
     PORT="${TRIM_SERVICE_PORT:-8897}"
-    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --port \"${PORT}\" --host \"::\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
+    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --port \"${PORT}\" --host \"0.0.0.0\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
 
     if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME}" ] && command -v runuser >/dev/null 2>&1; then
         CMD="runuser -u ${TRIM_USERNAME} -- ${PY} ${ARGS}"
@@ -81,13 +81,30 @@ start_process() {
 
     log_msg "Starting: ${CMD}"
     bash -c "${CMD}" >> "${LOG_FILE}" 2>&1 &
-    printf "%s" "$!" > "${PID_FILE}"
+    local wrapper=$!
+    # $! 是 bash/runuser 的 PID，杀它不一定能带走真正的服务进程；
+    # 等 python 起来后记录它自己的 PID
+    local real=""
+    local i=0
+    while [ $i -lt 20 ]; do
+        # 只认命令行首词为 python 的进程：runuser/sudo 的 cmdline 里也带 python 路径
+        real=$(ps -eo pid=,args= 2>/dev/null | awk '/server\/photowall\.py/ && $2 ~ /python/ {print $1; exit}')
+        [ -n "${real}" ] && break
+        sleep 0.3
+        i=$((i + 1))
+    done
+    printf "%s" "${real:-${wrapper}}" > "${PID_FILE}"
 
-    # 等待 socket 出现，最多 10 秒
+    # 等待 socket 出现，最多 20 秒；进程提前退出则立刻失败，不再干等
     local count=0
-    while [ ! -S "${SOCK_FILE}" ] && [ $count -lt 20 ]; do
+    local pid_now
+    while [ ! -S "${SOCK_FILE}" ] && [ $count -lt 40 ]; do
         sleep 0.5
         count=$((count + 1))
+        pid_now=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+        if [ -n "${pid_now}" ] && ! check_process "${pid_now}"; then
+            break
+        fi
     done
 
     if [ ! -S "${SOCK_FILE}" ]; then

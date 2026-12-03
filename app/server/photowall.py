@@ -1032,8 +1032,9 @@ class Preloader:
 
 class Library:
     def __init__(self, media_roots, fav_dir, data_dir, trash_dir=None):
-        self.media_roots = [os.path.abspath(p) for p in media_roots if os.path.isdir(p)]
-        self.fav_dir = os.path.abspath(fav_dir)
+        # 统一用 realpath：请求侧访问的是 realpath，两边不一致会把合法路径判成 403
+        self.media_roots = [os.path.realpath(p) for p in media_roots if os.path.isdir(p)]
+        self.fav_dir = os.path.realpath(fav_dir)
         self.thumbs = None      # main() 里注入，用于列表返回时预热缩略图
         self.data_dir = data_dir
         self.guard = threading.RLock()
@@ -1569,8 +1570,9 @@ class Library:
         threading.Thread(target=run, daemon=True).start()
 
     def list_media(self, kinds, seed, offset, limit, sub=None, root=None):
-        # 瀑布流只遍历授权目录，收藏夹不重复计入
-        roots = [root] if root else self.media_roots
+        # 瀑布流只遍历授权目录，收藏夹不重复计入；一个目录都没授权时退回全部根，
+        # 否则收藏夹里有内容也会显示成空
+        roots = [root] if root else (self.media_roots or self.all_roots())
         lists = []
         for r in roots:
             if not os.path.isdir(r):
@@ -1925,10 +1927,13 @@ class Library:
         if exist and os.path.exists(exist):
             return {"ok": True, "fav": exist, "already": True}
         if within(src, self.fav_dir):
-            # 已经在收藏夹里了
+            # 传进来的是收藏夹里的副本：走 fav_map 找回原始文件，不写 src→src 的自映射
             with self.guard:
-                self.fav_src[src] = src
-                self._save_fav()
+                meta = self.fav_map.get(src) or {}
+                origin = meta.get("src")
+                if origin:
+                    self.fav_src[origin] = src
+                    self._save_fav()
             return {"ok": True, "fav": src, "already": True}
 
         base = os.path.basename(src)
@@ -1970,7 +1975,15 @@ class Library:
     def remove_favorite(self, src):
         src = os.path.realpath(src)
         with self.guard:
-            target = self.fav_src.pop(src, None)
+            if within(src, self.fav_dir):
+                # 传的是收藏夹里的副本：它本身就是落点，同时清掉原始文件的映射
+                target = src
+                meta = self.fav_map.get(src) or {}
+                origin = meta.get("src")
+                if origin:
+                    self.fav_src.pop(origin, None)
+            else:
+                target = self.fav_src.pop(src, None)
             if target:
                 self.fav_map.pop(target, None)
             self._save_fav()
@@ -2596,6 +2609,12 @@ class Handler(BaseHTTPRequestHandler):
                         self.end_headers()
                         return
                     end = min(end, size - 1)
+                    if end < start:          # 例如 bytes=100-50，拒绝而不是发出负长度
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % size)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     partial = True
 
         length = end - start + 1
@@ -2694,10 +2713,18 @@ class Handler(BaseHTTPRequestHandler):
 # 服务器
 # --------------------------------------------------------------------------
 
+class ThreadingHTTPServer4(ThreadingHTTPServer):
+    """IPv4 监听，队列与 IPv6 版本保持一致。"""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
 class ThreadingHTTPServer6(ThreadingHTTPServer):
     """监听 IPv6 并接受 IPv4 连接（双栈），固定端口对外访问需要它。"""
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 64     # 默认 5，手机端并发拉缩略图时容易丢连接
     address_family = socket.AF_INET6
 
     def server_bind(self):
@@ -2970,6 +2997,65 @@ def main():
     log("env TRIM_DATA_ACCESSIBLE_PATHS = %r" % os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS"))
 
     lib = Library(roots, fav_dir, args.data, trash_dir)
+
+    Handler.library = lib
+    Handler.static_dir = os.path.realpath(args.static)
+    Handler.base_prefix = args.prefix if args.prefix is not None else "/app/%s" % args.appname
+    Handler.settings_file = os.path.join(args.data, "settings.json")
+    Handler.data_dir = os.path.abspath(args.data)
+    Handler.share_paths = split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS"))
+    Handler.started_at = time.time()
+
+    # 先绑定 socket 与端口，启动探测能立刻通过；缩略图索引（首次要扫盘）放到监听之后。
+    # 之前顺序相反，扫描超时就会因「socket 不存在」被误判为启动失败。
+    tcp_srv = None
+    srv = None
+
+    class TcpHandler(Handler):
+        pass
+
+    TcpHandler.base_prefix = ""
+    try:
+        if args.socket:
+            srv = UnixHTTPServer(args.socket, Handler)
+            try:
+                os.chmod(args.socket, 0o666)
+            except OSError:
+                pass
+            log("listening on unix socket %s (prefix=%s)" % (args.socket, Handler.base_prefix))
+
+            # 固定端口：桌面图标在新标签页直接打开 http://<NAS>:<port>/，前缀为空
+            if args.port:
+                host = args.host or "0.0.0.0"
+                server_cls = ThreadingHTTPServer6 if ":" in str(host) else ThreadingHTTPServer4
+                tcp_srv = server_cls((host, int(args.port)), TcpHandler)
+                log("listening on http://%s:%s (prefix=)" % (host, args.port))
+        else:
+            port = args.port or 8787
+            host = args.host or "0.0.0.0"
+            server_cls = ThreadingHTTPServer6 if ":" in str(host) else ThreadingHTTPServer4
+            srv = server_cls((host, port), Handler)
+            log("listening on http://%s:%d (prefix=%s)" % (host, port, Handler.base_prefix))
+    except Exception:
+        # 绑定失败时把另一边和 socket 文件一起清掉，避免留下「看起来已启动」的空壳
+        if tcp_srv is not None:
+            try:
+                tcp_srv.server_close()
+            except Exception:
+                pass
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        if args.socket and os.path.exists(args.socket):
+            try:
+                os.unlink(args.socket)
+            except OSError:
+                pass
+        raise
+
+    # 缩略图缓存目录（构造时会扫描已有缓存，耗时，放在端口绑定之后）
     default_thumb_dir = os.path.join(args.data, "thumbs")
     thumb_dir = default_thumb_dir
     saved_dir = user_settings.get("cache_dir")
@@ -2981,45 +3067,14 @@ def main():
                         cache_limit=int(thumb_gb * 1024 ** 3),
                         min_keep=thumb_keep)
     lib.thumbs = thumbs
-
-    Handler.library = lib
     Handler.thumbs = thumbs
-    Handler.static_dir = os.path.realpath(args.static)
-    Handler.base_prefix = args.prefix if args.prefix is not None else "/app/%s" % args.appname
-    Handler.settings_file = os.path.join(args.data, "settings.json")
-    Handler.data_dir = os.path.abspath(args.data)
     Handler.preloader = Preloader(lib, thumbs)
-    Handler.share_paths = split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS"))
-    Handler.started_at = time.time()
+
+    if tcp_srv is not None:
+        threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
 
     thumbs.prune_async()     # 启动时先做一次轻量巡检，不阻塞首屏
     lib.warmup()
-
-    tcp_srv = None
-    if args.socket:
-        srv = UnixHTTPServer(args.socket, Handler)
-        try:
-            os.chmod(args.socket, 0o666)
-        except OSError:
-            pass
-        log("listening on unix socket %s (prefix=%s)" % (args.socket, Handler.base_prefix))
-
-        # 固定端口：桌面图标在新标签页直接打开 http://<NAS>:<port>/，前缀为空
-        if args.port:
-            class TcpHandler(Handler):
-                pass
-
-            TcpHandler.base_prefix = ""
-            host = args.host if ":" in str(args.host) else "::"
-            tcp_srv = ThreadingHTTPServer6((host, int(args.port)), TcpHandler)
-            threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
-            log("listening on http://%s:%s (prefix=)" % (host, args.port))
-    else:
-        port = args.port or 8787
-        host = args.host
-        server_cls = ThreadingHTTPServer6 if ":" in str(host) else ThreadingHTTPServer
-        srv = server_cls((host, port), Handler)
-        log("listening on http://%s:%d (prefix=%s)" % (host, port, Handler.base_prefix))
 
     try:
         srv.serve_forever()

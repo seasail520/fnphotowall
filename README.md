@@ -10,7 +10,7 @@
 ![后端](https://img.shields.io/badge/后端-Python%203%20标准库-5fe3c4)
 ![入口](https://img.shields.io/badge/入口-统一网关%20Unix%20Socket%2Fapp%2Ffnphotowall-orange)
 ![平台](https://img.shields.io/badge/平台-fnOS-5fe3c4)
-![版本](https://img.shields.io/badge/版本-v1.5.3-7e9bff)
+![版本](https://img.shields.io/badge/版本-v1.5.5-7e9bff)
 ![License](https://img.shields.io/badge/License-MIT-5fe3c4)
 
 ---
@@ -121,6 +121,8 @@
 
 | 版本 | 主要更新 |
 | --- | --- |
+| **v1.5.5** | IPv4 监听队列 64；PID 记录真正的 python 进程，修 stop/status 误判 |
+| **v1.5.4** | 安全与稳定性：8897 仅监听 IPv4、启动顺序重排（先绑端口后扫缩略图）、PID 记录真实进程、Range 非法区间返回 416、监听队列 64、路径 realpath 统一；修复收藏副本映射、删除后卡片错位、刷新重复请求、ESC 误关大图、批量删除误移除失败项、搜索删除不同步、收藏♥缺失、加载中刷新丢失、切目录渲染串台 |
 | **v1.5.3** | 修复 `TRIM_DATA_SHARE_PATHS` 缺失时收藏夹被解析到 `data/favorites`、界面误显示「收藏被清空」的问题，改为按 `/vol1/@appshare/<appname>` 兜底 |
 | **v1.5.2** | 删除改为移入飞牛文件系统回收站 `.@#local/trash`（保留相对路径，可在飞牛回收站还原）；回收站不可写时回退应用暂存区并说明原因 |
 | **v1.5.1** | 修复超高分辨率图片原图加载后的清晰度劣化：缩放机制由 transform scale 改为直接调整图片宽高，浏览器按目标尺寸光栅化，放大到 1:1 也保持像素级清晰 |

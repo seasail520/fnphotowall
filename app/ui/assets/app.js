@@ -127,6 +127,7 @@
     }
     clear() {
       this.cards = [];
+      this.gen = (this.gen || 0) + 1;   // 让还在分帧追加的旧渲染立刻失效
       this.el.innerHTML = '';
       this.el.style.height = '0px';
     }
@@ -241,7 +242,8 @@
 
   function applyCardHeart(el, fav) {
     let heart = el.querySelector('.card-heart');
-    const capFav = el.querySelector('.cap-fav');
+    const cap = el.querySelector('.card-cap');
+    let capFav = el.querySelector('.cap-fav');
     if (fav && !heart) {
       heart = document.createElement('div');
       heart.className = 'card-heart';
@@ -249,6 +251,13 @@
       el.appendChild(heart);
     } else if (!fav && heart) {
       heart.remove();
+    }
+    // 建卡时不是收藏，标题栏就没有 ♥ 节点；收藏后要补出来，否则只有角标变了
+    if (fav && !capFav && cap) {
+      capFav = document.createElement('span');
+      capFav.className = 'cap-fav';
+      capFav.textContent = '♥';
+      cap.insertBefore(capFav, cap.firstChild);
     }
     if (capFav) capFav.style.display = fav ? '' : 'none';
   }
@@ -722,9 +731,10 @@
       const r = await post('/api/delete', { paths: items.map(i => i.path), confirm: true });
       const results = r.results || [];
       const failed = results.filter(x => !x.ok);
+      const failedPaths = new Set(failed.map(x => x.path));
       exitSelect();
-      // 瀑布流只做本地移除：重载会重新随机排序，且容易撞上后台索引刷新的中间态
-      items.forEach(it => removeItemEverywhere(it.path));
+      // 只移除真正成功的项：失败的文件还在原处，从列表里抹掉会让人以为删掉了
+      items.forEach(it => { if (!failedPaths.has(it.path)) removeItemEverywhere(it.path); });
       if (items.some(it => it.isDir)) await refreshCounts();
       if (state.view === 'folder') await loadFolder(state.folder.path, false);
       if (failed.length) {
@@ -748,8 +758,10 @@
   function appendCards(kind, items, startIndex, small) {
     return new Promise(resolve => {
       const grid = grids[kind];
+      const gen = grid.gen || 0;
       let i = 0;
       const step = () => {
+        if (gen !== (grid.gen || 0)) { resolve(); return; }   // 已被 clear，放弃旧批次
         const frag = document.createDocumentFragment();
         const end = Math.min(i + CHUNK, items.length);
         for (; i < end; i++) {
@@ -768,7 +780,10 @@
           card.el.addEventListener('click', () => {
             if (lp.consumed()) return;             // 长按已进入多选，吞掉这次点击
             if (sel.on) { toggleSelect(meta, card.el); return; }
-            openViewer(kind, idx);
+            // 删除后列表会变短，缓存的 idx 会指错图；按 path 现查
+            const list = currentItems(kind);
+            const real = list.findIndex(x => x.path === meta.path);
+            openViewer(kind, real < 0 ? 0 : real);
           });
           grid.add(card);
           frag.appendChild(card.el);
@@ -785,7 +800,10 @@
   async function loadFeed(kind, reset, refresh) {
     const f = state.feeds[kind];
     const grid = grids[kind];
-    if (f.loading) return;
+    if (f.loading) {
+      if (reset) f.pendingReset = true;    // 正在加载时点刷新，等这轮结束后重来
+      return;
+    }
     if (reset) {
       f.items = [];
       f.offset = 0;
@@ -822,6 +840,10 @@
     } finally {
       f.loading = false;
       $('#sent-' + kind).classList.remove('is-loading');
+      if (f.pendingReset) {
+        f.pendingReset = false;
+        loadFeed(kind, true, refresh);
+      }
     }
   }
 
@@ -991,6 +1013,7 @@
         openViewer('search', idx < 0 ? 0 : idx);
       });
     }
+    row.dataset.path = item.path;
     return row;
   }
 
@@ -1282,8 +1305,7 @@
   });
 
   $('#folderRefresh').addEventListener('click', () => {
-    fetch(BASE + '/api/folder?path=' + encodeURIComponent(state.folder.path || '') + '&refresh=1').catch(() => {});
-    loadFolder(state.folder.path, false);
+    loadFolder(state.folder.path, false, true);
   });
 
   /* ---------------- 大图浏览 ---------------- */
@@ -2035,6 +2057,10 @@
       if (e.key === 'Escape') closeSettings();
       return;
     }
+    if (modalEl.classList.contains('is-open')) {
+      if (e.key === 'Escape') { closeModal(false); e.preventDefault(); }
+      return;                       // 确认框在最上层，别让 ESC 穿透去关大图
+    }
     if (!state.viewer.open) return;
     if (e.key === 'Escape') { if (state.viewer.sheet) closeSheet(); else closeViewer(); }
     else if (e.key === 'ArrowLeft') go(-1);
@@ -2212,6 +2238,15 @@
         grid.schedule();
         $('#filesCount').textContent = state.folder.data.files.length
           ? state.folder.data.files.length + ' 个文件' : '';
+      }
+    }
+    // 搜索结果：列表数据与已渲染的行都要同步，否则点进去是已删除的图
+    if (search.files && search.files.length) {
+      search.files = search.files.filter(it => it.path !== path);
+      if (searchEl.list) {
+        Array.from(searchEl.list.querySelectorAll('.search-item')).forEach(r => {
+          if (r.dataset.path === path) r.remove();
+        });
       }
     }
     // viewer 列表
