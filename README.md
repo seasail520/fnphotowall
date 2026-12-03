@@ -203,27 +203,24 @@ fnpack build --directory fnphotowall
 
 ## 包签名
 
-分发包在 fpk 内嵌了一份签名，不修改 manifest 与 app.tgz：
+正式包使用官方 `fnpack` 1.3.3 签名，产物内嵌标准 `META-INF`：
 
 | 文件 | 内容 |
 | --- | --- |
-| `checksums.txt` | `manifest` 与 `app.tgz` 的 SHA-256 清单 |
-| `signature` | 对 `checksums.txt` 的 CMS 签名（DER，含签名证书） |
+| `META-INF/checksums.json` | 包内全部文件的 SHA-256 清单 |
+| `META-INF/signature.json` | `RSA-SHA256` 签名与证书指纹 |
+| `META-INF/developer.crt` | 签名者证书 |
 
-签名者 `CN=fnOS Development: dev_<id>`，签发者 `fnOS App Center CA`，算法 `sha256WithRSAEncryption`（RSA 2048）。
-
-校验：
+首次使用需导入开发者证书：
 
 ```bash
-mkdir -p /tmp/v && tar -xzf fnphotowall.fpk -C /tmp/v && cd /tmp/v
-sha256sum -c checksums.txt
-openssl cms -verify -binary -inform DER -noverify -in signature -out /tmp/sums.txt
-diff checksums.txt /tmp/sums.txt
+fnpack cert import -key ./developer.key -crt ./developer.crt
+fnpack cert status
 ```
 
-`-noverify` 跳过证书链（本机没有 App Center CA 根证书），只验证签名与内容；要校验签名者身份，需提供该 CA 的根证书。
+之后 `fnpack build` 会自动签名；`fnpack build --nosign` 仅用于本地调试，不能上架。
 
-飞牛应用中心安装时不校验证书链，这份签名用于分发渠道的来源与完整性核验。
+> Windows 版 fnpack 1.3.3 在打包结尾会报 `Compress ... sync ...: Access is denied`（Go 对只读句柄调用 `Sync` 的缺陷），换目录、换 TEMP、非沙箱、管理员权限均无效。带签名的包需在 Linux/macOS 上构建，或使用 `fnpack` 1.2.3 构建后再补签。
 
 ## 安装与配置
 
