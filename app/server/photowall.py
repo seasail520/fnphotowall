@@ -2006,6 +2006,53 @@ class Library:
             owner = str(st.st_uid)
         return (owner, "%04o" % (st.st_mode & 0o7777))
 
+    # ---------- 飞牛文件系统回收站 /volN/<uid>/.@#local/trash ----------
+    @staticmethod
+    def find_fn_trash(path):
+        """向上查找飞牛回收站。返回 (trash_dir, user_root)，找不到返回 (None, None)。"""
+        p = os.path.dirname(os.path.abspath(path))
+        while True:
+            cand = os.path.join(p, ".@#local")
+            if os.path.isdir(cand):
+                return os.path.join(cand, "trash"), p
+            parent = os.path.dirname(p)
+            if parent == p:
+                return None, None
+            p = parent
+
+    @staticmethod
+    def _fn_trash_target(path, trash, user_root):
+        """回收站内的落点：保留相对用户根目录的路径，同名加序号。"""
+        rel = os.path.relpath(path, user_root)
+        dst = os.path.join(trash, rel)
+        if os.path.exists(dst):
+            base, ext = os.path.splitext(dst)
+            n = 1
+            while os.path.exists(dst):
+                dst = "%s (%d)%s" % (base, n, ext)
+                n += 1
+        return dst
+
+    def _move_to_fn_trash(self, path):
+        """移入飞牛回收站。成功返回 (落点, None)，失败返回 (None, 原因)。"""
+        trash, user_root = self.find_fn_trash(path)
+        if not trash:
+            return None, "未找到 .@#local/trash"
+        if within(path, trash):
+            return None, "文件已在回收站内"
+        dst = self._fn_trash_target(path, trash, user_root)
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(path, dst)
+        except PermissionError as e:
+            return None, ("回收站无写权限（%s）。需要给应用用户 fnphotowall 授予 "
+                          "「%s」的读写权限" % (e.strerror or e, trash))
+        except OSError as e:
+            if os.path.exists(dst) and not os.path.exists(path):
+                return dst, None
+            return None, str(e)
+        return dst, None
+
     def _trash_target(self, path):
         """算出暂存区内的落点。保留它在所属相册目录下的相对路径，便于辨认来源。"""
         root = None
@@ -2039,7 +2086,12 @@ class Library:
         return dst
 
     def _move_to_trash(self, path):
-        """把文件或文件夹移动到暂存区，返回落点路径。"""
+        """移入回收站。优先飞牛文件系统回收站，失败回退应用暂存区。
+        返回 (落点, 'fn'|'app', 回退原因)。"""
+        fn_dst, fn_err = self._move_to_fn_trash(path)
+        if fn_dst:
+            return fn_dst, "fn", None
+
         dst = self._trash_target(path)
         try:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -2063,7 +2115,7 @@ class Library:
                     "请在文件管理器中手动清理原目录。" % (os.path.basename(path), e)
                 )
             raise ValueError("移动到暂存区失败：%s" % e)
-        return dst
+        return dst, "app", fn_err
 
     def _drop_from_index(self, path):
         """删除后立即从内存索引里移除，避免后台重扫完成前接口返回中间态（比如整屏变空）。"""
@@ -2096,7 +2148,7 @@ class Library:
                 raise ValueError("不能删除授权目录本身")
 
         # 移到暂存区，不动磁盘上的内容
-        dst = self._move_to_trash(path)
+        dst, where, note = self._move_to_trash(path)
 
         # 若删的是收藏夹里的条目，把映射清理掉
         fav_copy = None
@@ -2132,7 +2184,7 @@ class Library:
                 self._refresh_async(r)
             except Exception:
                 pass
-        return {"ok": True, "path": path, "trash": dst}
+        return {"ok": True, "path": path, "trash": dst, "where": where, "note": note}
 
     def delete_many(self, paths):
         """批量移入暂存区（文件或文件夹）。逐项返回结果，单项失败不影响其他项。"""
@@ -2140,7 +2192,7 @@ class Library:
         for p in paths:
             try:
                 r = self.delete(p)
-                results.append({"path": p, "ok": True, "trash": r.get("trash")})
+                results.append({"path": p, "ok": True, "trash": r.get("trash"), "where": r.get("where")})
             except Exception as e:
                 results.append({"path": p, "ok": False, "error": str(e)})
         return {"ok": True, "results": results}

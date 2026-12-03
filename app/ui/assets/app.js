@@ -709,11 +709,11 @@
     const items = Array.from(sel.items.values());
     if (!items.length) return;
     const dirs = items.filter(i => i.isDir).length;
-    const ok = await confirmBox('移入暂存区',
-      '<b>' + items.length + '</b> 项将被移入<b>暂存区</b>' +
+    const ok = await confirmBox('移入回收站',
+      '<b>' + items.length + '</b> 项将被移入<b>回收站</b>' +
       (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其全部内容）' : '') +
-      '。<br>文件只是换了位置，不会立刻从磁盘删除。可在共享目录的「回收站」文件夹中手动清理。',
-      '移入暂存区', 'move');
+      '。<br>文件只是换了位置，可在飞牛「回收站」里还原。',
+      '移入回收站', 'move');
     if (!ok) return;
 
     const btn = $('#selDelete');
@@ -728,12 +728,12 @@
       if (items.some(it => it.isDir)) await refreshCounts();
       if (state.view === 'folder') await loadFolder(state.folder.path, false);
       if (failed.length) {
-        toast('已移入暂存区 ' + (items.length - failed.length) + ' 项，' + failed.length + ' 项失败：' + failed[0].error, true);
+        toast('已移入回收站 ' + (items.length - failed.length) + ' 项，' + failed.length + ' 项失败：' + failed[0].error, true);
       } else {
-        toast('已移入暂存区 ' + items.length + ' 项');
+        toast('已移入回收站 ' + items.length + ' 项');
       }
     } catch (e) {
-      toast('移动失败：' + e.message, true);
+      toast('移入回收站失败：' + e.message, true);
     } finally {
       btn.disabled = false;
     }
@@ -2155,17 +2155,18 @@
     const item = state.viewer.items[state.viewer.index];
     if (!item) return;
     const ok = await confirmBox(
-      '移入暂存区',
-      '<b>' + escapeHtml(item.name) + '</b><br>文件将移动到共享目录的「回收站」文件夹，稍后可手动清理。',
-      '移入暂存区', 'move'
+      '移入回收站',
+      '<b>' + escapeHtml(item.name) + '</b><br>文件将移入飞牛「回收站」，可在那里还原。',
+      '移入回收站', 'move'
     );
     if (!ok) return;
     const btn = $('#vDel');
     btn.classList.add('is-busy');
     try {
-      await post('/api/delete', { path: item.path, confirm: true });
+      const r = await post('/api/delete', { path: item.path, confirm: true });
       removeItemEverywhere(item.path);
-      toast('已移入暂存区');
+      toast(r.where === 'fn' ? '已移入回收站'
+        : '已移入应用暂存区（系统回收站不可写' + (r.note ? '：' + r.note : '') + '）');
 
       const v = state.viewer;
       if (!v.items.length) { closeViewer(); }

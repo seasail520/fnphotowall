@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.5.1
+version               = 1.5.2
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -12,4 +12,4 @@ desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 service_port          = 8897
 checkport             = true
-changelog             = v1.5.1：修复超高分辨率图片加载原图后清晰度劣化的问题。缩放由 transform scale 改为直接调整图片宽高（transform 只做平移），浏览器按目标尺寸光栅化，任何倍率都清晰，最大可放大到 1:1。
+changelog             = v1.5.2：删除改为移入飞牛文件系统回收站（/volN/<uid>/.@#local/trash），保留相对路径，可在飞牛「回收站」还原；回收站不可写时自动回退应用暂存区并在提示中说明原因。含 v1.5.1 的高分辨率清晰度修复。
