@@ -10,7 +10,7 @@
 ![后端](https://img.shields.io/badge/后端-Python%203%20标准库-5fe3c4)
 ![入口](https://img.shields.io/badge/入口-统一网关%20Unix%20Socket%2Fapp%2Ffnphotowall-orange)
 ![平台](https://img.shields.io/badge/平台-fnOS-5fe3c4)
-![版本](https://img.shields.io/badge/版本-v1.5.2-7e9bff)
+![版本](https://img.shields.io/badge/版本-v1.5.3-7e9bff)
 ![License](https://img.shields.io/badge/License-MIT-5fe3c4)
 
 ---
@@ -121,6 +121,7 @@
 
 | 版本 | 主要更新 |
 | --- | --- |
+| **v1.5.3** | 修复 `TRIM_DATA_SHARE_PATHS` 缺失时收藏夹被解析到 `data/favorites`、界面误显示「收藏被清空」的问题，改为按 `/vol1/@appshare/<appname>` 兜底 |
 | **v1.5.2** | 删除改为移入飞牛文件系统回收站 `.@#local/trash`（保留相对路径，可在飞牛回收站还原）；回收站不可写时回退应用暂存区并说明原因 |
 | **v1.5.1** | 修复超高分辨率图片原图加载后的清晰度劣化：缩放机制由 transform scale 改为直接调整图片宽高，浏览器按目标尺寸光栅化，放大到 1:1 也保持像素级清晰 |
 | **v1.5.0** | 移除「超清」按钮与超清层，功能并入「原图」；预览加载改为按文件大小（<1000KB）与像素（≤2400 万）判断，小图直接上原图，其余先预览、按需加载；原图加载期间在按钮下方显示百分比进度；单击画面外空白直接退出预览；配置固定端口 8897 与新标签页入口，支持 IPv6 双栈 |

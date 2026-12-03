@@ -2878,11 +2878,21 @@ def gather_roots(args, cfg=None):
     return uniq
 
 
+def _default_share_dir(appname):
+    """环境变量缺失时的兜底：飞牛共享目录固定为 /vol1/@appshare/<appname>。
+    否则收藏夹会静默落到 data/favorites，界面上表现为「收藏被清空」。"""
+    cand = os.path.join("/vol1/@appshare", appname or "")
+    return cand if os.path.isdir(cand) else None
+
+
 def gather_fav_dir(args):
     if args.fav:
         return os.path.abspath(args.fav)
     for p in split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS")):
         return os.path.join(p, "收藏")
+    share = _default_share_dir(getattr(args, "appname", ""))
+    if share:
+        return os.path.join(share, "收藏")
     return os.path.join(args.data, "favorites")
 
 
@@ -2892,6 +2902,9 @@ def gather_trash_dir(args):
         return os.path.abspath(args.trash)
     for p in split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS")):
         return os.path.join(p, "回收站")
+    share = _default_share_dir(getattr(args, "appname", ""))
+    if share:
+        return os.path.join(share, "回收站")
     return None
 
 
