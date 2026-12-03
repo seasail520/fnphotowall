@@ -201,6 +201,30 @@ fnpack build --directory fnphotowall
 
 > 打包前需清理 `app/server/__pycache__`，否则将被包含进 `app.tgz`。
 
+## 包签名
+
+分发包在 fpk 内嵌了一份签名，不修改 manifest 与 app.tgz：
+
+| 文件 | 内容 |
+| --- | --- |
+| `checksums.txt` | `manifest` 与 `app.tgz` 的 SHA-256 清单 |
+| `signature` | 对 `checksums.txt` 的 CMS 签名（DER，含签名证书） |
+
+签名者 `CN=fnOS Development: dev_<id>`，签发者 `fnOS App Center CA`，算法 `sha256WithRSAEncryption`（RSA 2048）。
+
+校验：
+
+```bash
+mkdir -p /tmp/v && tar -xzf fnphotowall.fpk -C /tmp/v && cd /tmp/v
+sha256sum -c checksums.txt
+openssl cms -verify -binary -inform DER -noverify -in signature -out /tmp/sums.txt
+diff checksums.txt /tmp/sums.txt
+```
+
+`-noverify` 跳过证书链（本机没有 App Center CA 根证书），只验证签名与内容；要校验签名者身份，需提供该 CA 的根证书。
+
+飞牛应用中心安装时不校验证书链，这份签名用于分发渠道的来源与完整性核验。
+
 ## 安装与配置
 
 1. **下载**：从 [Releases](../../releases) 页面获取最新的 `fnphotowall.fpk`（仓库不存放构建产物）
