@@ -1660,7 +1660,7 @@
   });
 
   /* ---------------- 大图缩放（滚轮 / 捏合 / 双击 / 拖动） ---------------- */
-  const zoom = { s: 1, x: 0, y: 0 };
+  const zoom = { s: 1, x: 0, y: 0, rs: 1, rx: 0, ry: 0 };
   // 1× 时图片在舞台里的实际显示尺寸。放大改为直接调宽高（不再用 transform scale），
   // 这样浏览器按目标尺寸光栅化，任何倍率都清晰；transform 只承担平移。
   let baseW = 0, baseH = 0;
@@ -1670,13 +1670,15 @@
     const it = state.viewer.items[state.viewer.index];
     return !!it && it.kind === 'image';
   }
-  function applyZoom(animate) {
-    const z = zoom.s;
-    if (!baseW) {
-      baseW = vImage.offsetWidth || 0;
-      baseH = vImage.offsetHeight || 0;
-    }
-    if (z <= 1.001 || !baseW) {
+  // 双击/复位的过渡时长；动画期间用 scale 做视觉过渡，结束后把宽高落定，
+  // 这样既流畅又能保持最终 1:1 的清晰度
+  const ZOOM_ANIM_MS = 220;
+  let zoomAnimId = 0;
+  let zoomAnimUntil = 0;
+
+  /** 把当前视觉状态固化为目标倍率（动画收尾，也用于无动画的直接落位） */
+  function commitZoom(z) {
+    if (z <= 1.001) {
       vImage.style.maxWidth = '';
       vImage.style.maxHeight = '';
       vImage.style.width = '';
@@ -1689,11 +1691,65 @@
       vImage.style.height = Math.round(baseH * z) + 'px';
       vImage.style.transform = 'translate3d(' + zoom.x + 'px,' + zoom.y + 'px,0)';
     }
+    vImage.style.transformOrigin = '';
+    // 下一帧再恢复 CSS 的 opacity 过渡：同帧恢复会让刚落定的宽高吃到过渡，滚轮缩放会卡
+    requestAnimationFrame(() => { vImage.style.transition = ''; });
+    zoom.rs = z; zoom.rx = zoom.x; zoom.ry = zoom.y;
+  }
+
+  function applyZoom(animate) {
+    const z = zoom.s;
+    if (!baseW) {
+      baseW = vImage.offsetWidth || 0;
+      baseH = vImage.offsetHeight || 0;
+    }
+    if (!baseW) return;
+
+    const cur = zoom.rs || 1;              // 当前实际渲染倍率
+    const rx = zoom.rx || 0;               // 当前实际平移
+    const ry = zoom.ry || 0;
+    const id = ++zoomAnimId;
+
+    // 无动画，或目标与现状几乎一致：直接落位
+    if (!animate || Math.abs(z - cur) < 0.02) {
+      vImage.style.transition = 'none';
+      commitZoom(z);
+      vImage.classList.toggle('is-zoomed', z > 1.01);
+      updateOneButton();
+      if (z > 1.01) maybeAutoUpgrade();
+      return;
+    }
+
+    // 起点：把当前视觉尺寸固定成宽高，位移用当前实际值
+    vImage.style.transition = 'none';
+    vImage.style.maxWidth = 'none';
+    vImage.style.maxHeight = 'none';
+    vImage.style.width = Math.round(baseW * cur) + 'px';
+    vImage.style.height = Math.round(baseH * cur) + 'px';
+    vImage.style.transformOrigin = '50% 50%';
+    vImage.style.transform = 'translate3d(' + rx + 'px,' + ry + 'px,0)';
+    void vImage.offsetWidth;               // 强制回流，浏览器才会认这段起点
+
+    // 终点：位移与 scale 一起过渡，视觉尺寸从 cur 平滑到 z
+    vImage.style.transition = 'transform ' + ZOOM_ANIM_MS + 'ms cubic-bezier(.22,.68,.28,1)';
+    vImage.style.transform =
+      'translate3d(' + zoom.x + 'px,' + zoom.y + 'px,0) scale(' + (z / cur) + ')';
+    zoomAnimUntil = performance.now() + ZOOM_ANIM_MS;
+
+    const done = () => {
+      if (id !== zoomAnimId) return;       // 已被后续操作接管
+      vImage.removeEventListener('transitionend', done);
+      commitZoom(z);
+    };
+    vImage.addEventListener('transitionend', done, { once: true });
+    // transitionend 在部分场景不触发（元素被隐藏、标签页切后台），兜底收尾
+    setTimeout(() => { if (id === zoomAnimId) done(); }, ZOOM_ANIM_MS + 100);
+
     vImage.classList.toggle('is-zoomed', z > 1.01);
     updateOneButton();
-    // 放大到超过预览图自身的像素密度时，自动换成原图，继续放大才不会糊
     if (z > 1.01) maybeAutoUpgrade();
   }
+
   function resetZoom(animate) {
     zoom.s = 1; zoom.x = 0; zoom.y = 0;
     applyZoom(animate);
@@ -1764,6 +1820,7 @@
   }
 
   function zoomToggle(px, py) {
+    if (performance.now() < zoomAnimUntil) return;   // 上一段缩放动画还没结束
     const ladder = zoomLadder();
     const maxIdx = ladder.length - 1;
     // 取最接近的档位，用户捏合到中间倍率时也能接着走
