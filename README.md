@@ -221,7 +221,7 @@ fnpack cert status
 
 之后 `fnpack build` 会自动签名；`fnpack build --nosign` 仅用于本地调试，不能上架。
 
-> Windows 版 fnpack 1.3.3 在打包结尾会报 `Compress ... sync ...: Access is denied`（Go 对只读句柄调用 `Sync` 的缺陷），换目录、换 TEMP、非沙箱、管理员权限均无效。带签名的包需在 Linux/macOS 上构建，或使用 `fnpack` 1.2.3 构建后再补签。
+> **Windows 请使用 fnpack 1.3.4 及以上。** 1.3.3 的 Windows 版在打包结尾会报 `Compress ... sync ...: Access is denied`（Go 对只读句柄调用 `Sync` 的缺陷），换目录、换 TEMP、非沙箱、管理员权限均无效；1.3.4 已修复，可直接出带签名的包。
 
 ## 安装与配置
 
