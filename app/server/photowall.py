@@ -92,6 +92,8 @@ STATIC_MIME = {
 THUMB_WIDTHS = (160, 240, 320, 480, 640, 960, 1280, 1920, 2560)
 DEFAULT_THUMB = 480
 PAGE_SIZE = 250                            # 每次瀑布流返回的照片数
+MAX_PAGE_LIMIT = 500                      # 单次请求硬上限，再大只会拖垮序列化
+CFLAG_MAX = 4000                         # 「已有缩略图」标记的最大条数，只用于缓存优先排序
 THUMB_CACHE_LIMIT = 10 * 1024 ** 3         # 缩略图缓存上限 10 GB
 THUMB_MIN_KEEP = 5000                      # 保底保留 5000 张 ≈ 20 屏 × 250 张
 THUMB_PRUNE_INTERVAL = 600                 # 每 10 分钟巡检一次缓存
@@ -1505,6 +1507,13 @@ class Library:
         d = self.dims.get(path)
         if d:
             return d
+        # 索引快照里已经带了宽高，直接用它。否则大 limit 的请求会逐条读图片头，
+        # 2000 条就是 2000 次磁盘 IO，接口能卡到一分钟。
+        iw, ih = item.get("w") or 0, item.get("h") or 0
+        if iw and ih:
+            with self.guard:
+                self.dims[path] = (iw, ih)
+            return (iw, ih)
         if item["kind"] == "image":
             d = image_dims(path, item["ext"]) or (0, 0)
             with self.guard:
@@ -1561,8 +1570,16 @@ class Library:
 
         def run():
             try:
+                # 全量十几万条算 SHA1 会把 GIL 占满，首屏请求被拖到十秒级。
+                # 只标记前 CFLAG_MAX 条（足够覆盖首屏和若干页），并分批让出 CPU。
+                done = 0
                 for it in items:
+                    if done >= CFLAG_MAX:
+                        break
                     it["_c"] = is_cached(it["path"], DEFAULT_THUMB, it["mtime"])
+                    done += 1
+                    if done % 500 == 0:
+                        time.sleep(0.005)
                 ent.get("_sorted", {}).clear()
             except Exception:
                 pass
@@ -2401,8 +2418,9 @@ class Handler(BaseHTTPRequestHandler):
                 limit = int(self._qp(query, "limit", str(PAGE_SIZE)))
             except ValueError:
                 limit = PAGE_SIZE
-            # limit<=0 表示不限量（放开 250 张的限制）
-            limit = 0 if limit <= 0 else min(20000, limit)
+            # limit<=0 曾经表示「不限量」，会把十几万条一次性序列化出去，
+            # 一次请求就能打满内存和带宽，这里改为落到默认页大小并设硬上限
+            limit = PAGE_SIZE if limit <= 0 else min(MAX_PAGE_LIMIT, limit)
             sub = self._qp(query, "dir")
             if sub:
                 sub = os.path.realpath(sub)
@@ -2622,6 +2640,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
+        # 只允许按声明的图片/视频类型解析，避免扩展名被伪装成 HTML/SVG 后在同源执行
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         if partial:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         if cache:

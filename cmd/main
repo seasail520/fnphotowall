@@ -40,8 +40,10 @@ status() {
         fi
         rm -f "${PID_FILE}"
     fi
-    # 兜底：按脚本路径判断
-    if pgrep -f "photowall.py" >/dev/null 2>&1; then
+    # 兜底：只认「命令行以 python 开头」的进程。
+    # 用宽松的 pgrep -f "photowall.py" 会把 shell/ssh 命令里出现该字样的进程也当成服务，
+    # 导致 status 误报 already running、start 直接跳过。
+    if pgrep -f "^[^ ]*python3? .*photowall\.py" >/dev/null 2>&1; then
         return 0
     fi
     return 1

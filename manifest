@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.5.6
+version               = 1.5.7
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -12,4 +12,4 @@ desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 service_port          = 8897
 checkport             = true
-changelog             = v1.5.6：修复双击缩放的过渡动画。缩放改为两段式：先用 transform 过渡做出视觉动画，结束后再把宽高落定，兼顾流畅与 1:1 清晰度；滚轮与捏合仍保持即时响应，动画期间双击自动节流。
+changelog             = v1.5.7：性能与稳定性修复。首屏接口不再对全量十几万条算缩略图标记（冷启动 10.3s → 2.0s）；limit<=0 不再返回全量、单次上限收到 500；列表尺寸优先取索引值，避免逐条读图片头；文件响应补 nosniff 与 CSP；启动脚本 status 不再把 shell 命令误判为服务。
