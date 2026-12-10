@@ -15,6 +15,7 @@
 import argparse
 import bisect
 import collections
+import contextlib
 import hashlib
 import heapq
 import json
@@ -173,6 +174,105 @@ def human_size(n):
     if i == 0:
         return "%d B" % n
     return ("%.2f" % v).rstrip("0").rstrip(".") + " " + units[i]
+
+
+# /vol2/1000/片 → 1000。fs 上飞牛把每个账号的个人目录放在 /volN/<uid>/ 下，
+# 这类目录只属于那个 uid，绝不能进全局根再给别的账号看。
+VOL_USER_RE = re.compile(r"^/vol\d+/(\d+)(?:/|$)")
+
+
+def root_owner(path):
+    """返回个人目录的属主 uid；共享目录、应用目录返回 None。"""
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    m = VOL_USER_RE.match(real.replace("\\", "/"))
+    return int(m.group(1)) if m else None
+
+
+def is_admin_uid(uid):
+    """uid 是否属于系统管理员组。
+
+    网关给的 X-Trim-Isadmin 只能当线索，不能当结论：拿到 socket 的本地进程
+    都能自己塞这个头。真正的判据是这个账号在不在 Administrators 组里。
+    """
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return False
+    if uid == 0:
+        return True
+    try:
+        import grp
+        import pwd
+    except ImportError:          # Windows 调试环境没有 pwd/grp
+        return None              # None = 无法判定，交给调用方决定
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return False
+    names = set(os.environ.get("PHOTOWALL_ADMIN_GROUPS", "Administrators")
+                .replace(";", ",").split(","))
+    names = {n.strip() for n in names if n.strip()}
+    try:
+        gids = set(os.getgrouplist(pw.pw_name, pw.pw_gid))
+    except (OSError, KeyError):
+        gids = {pw.pw_gid}
+    for name in names:
+        try:
+            g = grp.getgrnam(name)
+        except KeyError:
+            continue
+        if pw.pw_name in g.gr_mem or g.gr_gid in gids:
+            return True
+    return False
+
+
+def user_exists(uid):
+    """uid 是否是本机真实账号；没有 pwd 的平台（Windows 调试）返回 None。"""
+    try:
+        import pwd
+    except ImportError:
+        return None
+    try:
+        pwd.getpwuid(int(uid))
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def gateway_worker_ids():
+    """从 /proc 里认出网关 worker 的 uid 与 gid。
+
+    网关是 nginx，worker 进程在飞牛上不是 root 跑的（实际是 sshd 账号），
+    所以 socket 不能只靠 0600；也不能无脑 0666 给任何本地进程连。
+    返回 (uids, gids)，认不出来就返回空集合。
+    """
+    uids, gids = set(), set()
+    if not os.path.isdir("/proc"):
+        return uids, gids
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return uids, gids
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if "nginx: worker" not in cmd:
+            continue
+        try:
+            st = os.stat("/proc/%s" % pid)
+        except OSError:
+            continue
+        uids.add(st.st_uid)
+        gids.add(st.st_gid)
+    return uids, gids
 
 
 def ext_of(name):
@@ -1040,6 +1140,9 @@ class Library:
         self.thumbs = None      # main() 里注入，用于列表返回时预热缩略图
         self.data_dir = data_dir
         self.guard = threading.RLock()
+        # 每个请求线程自己的根目录集合。media_roots 是所有账号并集（还可能包含
+        # 启动时从系统查询来的共享目录），直接把并集给某个账号看就会串号。
+        self._local = threading.local()
         self.index = {}            # root -> {"ts":float,"items":[...],"paths":[...]}
         self._refreshing = set()   # 正在后台刷新的 root，避免重复扫描
         self._build_locks = {}     # root -> Lock，保证同一根同时只扫一次
@@ -1051,12 +1154,17 @@ class Library:
         self._dir_cache = {}       # base -> (ts, [目录路径])，供搜索用
         try:
             os.makedirs(self.fav_dir, exist_ok=True)
+            if not os.access(self.fav_dir, os.R_OK | os.W_OK | os.X_OK):
+                raise PermissionError("目录不可读写")
         except OSError as e:
             log("favorites dir not writable (%s), fallback to data dir: %s" % (self.fav_dir, e))
+            log("  ↑ 共享目录 /vol1/@appshare 需要应用账号有穿越权限（trimacl u:<uid>:x），"
+                "否则原有收藏会看起来全空")
             self.fav_dir = os.path.join(data_dir, "favorites")
             os.makedirs(self.fav_dir, exist_ok=True)
         self._load_fav()
         self._load_vmeta()
+        self._reconcile_fav()
 
         # 暂存区：删除不落盘销毁，而是移动到此处，由用户在文件管理器里手动清理。
         # 默认放在应用共享目录（文件管理器可见），不可写时退回运行数据目录。
@@ -1086,6 +1194,30 @@ class Library:
         except Exception:
             self.fav_map = {}
             self.fav_src = {}
+
+    def _reconcile_fav(self):
+        """启动时把收藏映射和磁盘对齐。
+
+        卸载 / 手删 / 换收藏目录都会留下「映射还在、副本已经没了」的条目，
+        收藏夹数量会虚高，收藏按钮也会显示成已收藏。这里以磁盘为准重建两张表。
+        """
+        with self.guard:
+            keep = {}
+            src_map = {}
+            for path, meta in list(self.fav_map.items()):
+                if not os.path.exists(path):
+                    continue
+                keep[path] = meta
+                src = (meta or {}).get("src")
+                if src:
+                    src_map[src] = path
+            dropped = len(self.fav_map) - len(keep)
+            changed = dropped > 0 or src_map != self.fav_src
+            self.fav_map, self.fav_src = keep, src_map
+            if changed:
+                self._save_fav()
+                log("favorites reconciled: %d 条有效，清掉 %d 条孤儿"
+                    % (len(keep), dropped))
 
     def _save_fav(self):
         try:
@@ -1153,8 +1285,27 @@ class Library:
         threading.Thread(target=run, daemon=True).start()
 
     # ---------- 索引 ----------
+    @contextlib.contextmanager
+    def request_scope(self, roots):
+        """把当前请求可见的根目录挂到线程上，is_allowed / 列表 / 搜索都用它。
+
+        后台线程（预热、重扫）没有 scope，拿到的仍是全部根。
+        """
+        prev = getattr(self._local, "roots", None)
+        self._local.roots = [os.path.realpath(r) for r in roots if r]
+        try:
+            yield
+        finally:
+            self._local.roots = prev
+
+    def visible_roots(self):
+        scoped = getattr(self._local, "roots", None)
+        if scoped is None:
+            return list(self.media_roots)
+        return list(scoped)
+
     def all_roots(self):
-        roots = list(self.media_roots)
+        roots = self.visible_roots()
         if os.path.isdir(self.fav_dir) and not any(within(self.fav_dir, r) for r in roots):
             roots.append(self.fav_dir)
         return roots
@@ -1436,7 +1587,7 @@ class Library:
 
     def all_media(self, kinds="image"):
         out = []
-        for r in self.media_roots:
+        for r in self.visible_roots():
             if not os.path.isdir(r):
                 continue
             try:
@@ -1514,7 +1665,7 @@ class Library:
         # 稍等一下再开工，避免刚启动就和首屏请求抢 CPU/IO
         time.sleep(2)
         picked = []
-        for r in self.media_roots:
+        for r in self.visible_roots():
             try:
                 picked.extend(self._ordered(r, "image", 0)[:n])
             except Exception:
@@ -1611,9 +1762,9 @@ class Library:
         threading.Thread(target=run, daemon=True).start()
 
     def list_media(self, kinds, seed, offset, limit, sub=None, root=None):
-        # 瀑布流只遍历授权目录，收藏夹不重复计入；一个目录都没授权时退回全部根，
-        # 否则收藏夹里有内容也会显示成空
-        roots = [root] if root else (self.media_roots or self.all_roots())
+        # 瀑布流只遍历当前请求可见的根，收藏夹不重复计入；一个目录都不可见时
+        # 退回 all_roots（只剩收藏夹），否则收藏夹里有内容也会显示成空
+        roots = [root] if root else (self.visible_roots() or self.all_roots())
         lists = []
         for r in roots:
             if not os.path.isdir(r):
@@ -1649,6 +1800,10 @@ class Library:
     def serialize(self, it, width=DEFAULT_THUMB):
         w, h = self._dims_for(it)
         q = quote(it["path"])
+        with self.guard:
+            # 收藏夹里的条目路径是副本路径，fav_src 里只有原图路径，
+            # 只看 fav_src 会让收藏夹里的每张图都显示成「未收藏」
+            is_fav = bool(self.fav_src.get(it["path"])) or bool(self.fav_map.get(it["path"]))
         data = {
             "path": it["path"],
             "name": it["name"],
@@ -1658,7 +1813,7 @@ class Library:
             "mtime": it["mtime"],
             "w": w,
             "h": h,
-            "fav": bool(self.fav_src.get(it["path"])),
+            "fav": is_fav,
             "thumb": "/api/thumb?path=%s&w=%d&v=%d" % (q, width, it["mtime"]),
             "src": "/api/file?path=%s" % q,
         }
@@ -1746,7 +1901,8 @@ class Library:
                     "total": 0, "truncated": False}
 
         if not base:
-            base = self.media_roots[0] if self.media_roots else ""
+            roots = self.visible_roots()
+            base = roots[0] if roots else ""
         if not base or not os.path.isdir(base):
             raise ValueError("搜索起始目录不存在")
         base = os.path.realpath(base)
@@ -1755,9 +1911,9 @@ class Library:
 
         files = []
         for root, ent in list(self.index.items()):
-            # 收藏夹里的条目与相册重复，搜索时只走相册
-            if normcase(root) == normcase(self.fav_dir):
-                continue
+            # 收藏夹不再整根跳过：在收藏夹里搜索时 base 就是 fav_dir，
+            # 跳过它等于永远搜不到；在相册里搜索时下面的 within 过滤
+            # 会把收藏副本挡在外面，不会和相册结果重复。
             for it in ent.get("items") or []:
                 if kw in it["name"].lower() and within(it["path"], base):
                     files.append(it)
@@ -1796,7 +1952,7 @@ class Library:
             files = []
             seen_dir = set()
             seen_file = set()
-            for r in self.media_roots:
+            for r in self.visible_roots():
                 fs, fls = self._dir_children(r)
                 for f in fs:
                     key = normcase(f["path"])
@@ -1944,10 +2100,19 @@ class Library:
         except OSError:
             self.index.pop(self.fav_dir, None)
             return
-        items.append({
+        row = {
             "path": target, "name": name, "kind": kind, "ext": ext_of(name),
             "size": st.st_size, "mtime": int(st.st_mtime), "rnd": 0, "_c": False,
-        })
+        }
+        # items 与 paths 必须同序：paths[lo:hi] 会被当成 items 的下标区间用
+        paths = ent.get("paths")
+        if isinstance(paths, list):
+            i = bisect.bisect_left(paths, target)
+            paths.insert(i, target)
+            items.insert(i, row)
+        else:
+            items.append(row)
+            ent["paths"] = sorted([it["path"] for it in items])
         ent["_sorted"] = {}
 
     def _fav_index_remove(self, target):
@@ -1957,6 +2122,9 @@ class Library:
         before = len(ent["items"])
         ent["items"] = [it for it in ent["items"] if it.get("path") != target]
         if len(ent["items"]) != before:
+            paths = ent.get("paths")
+            if isinstance(paths, list):
+                ent["paths"] = [p for p in paths if p != target]
             ent["_sorted"] = {}
 
     def add_favorite(self, src):
@@ -1965,8 +2133,14 @@ class Library:
             raise ValueError("文件不可访问")
         with self.guard:
             exist = self.fav_src.get(src)
-        if exist and os.path.exists(exist):
-            return {"ok": True, "fav": exist, "already": True}
+            if exist:
+                if within(exist, self.fav_dir) and (os.path.exists(exist) or os.path.islink(exist)):
+                    return {"ok": True, "fav": exist, "already": True}
+                # 映射还在但副本已经不在了（手动删过、或旧版本漏删），
+                # 先清掉这条脏记录，否则下面的命名循环会另起一个 (1) 副本
+                self.fav_map.pop(exist, None)
+                self.fav_src.pop(src, None)
+                self._save_fav()
         if within(src, self.fav_dir):
             # 传进来的是收藏夹里的副本：走 fav_map 找回原始文件，不写 src→src 的自映射
             with self.guard:
@@ -2014,29 +2188,38 @@ class Library:
         return {"ok": True, "fav": target, "already": False}
 
     def remove_favorite(self, src):
+        """取消收藏。收藏夹里的那份副本（硬链接 / 符号链接 / 拷贝）要一起删掉。
+
+        原来的实现只在 target != src 时删文件，而从收藏夹页面取消收藏时传进来的
+        正是副本路径，于是映射清了、p.jpg 还留在收藏夹里，下次收藏又生成 p (1).jpg。
+        """
         src = os.path.realpath(src)
+        target = None
         with self.guard:
             if within(src, self.fav_dir):
-                # 传的是收藏夹里的副本：它本身就是落点，同时清掉原始文件的映射
-                target = src
-                meta = self.fav_map.get(src) or {}
-                origin = meta.get("src")
-                if origin:
-                    self.fav_src.pop(origin, None)
+                meta = self.fav_map.get(src)
+                if meta:
+                    # 确认它确实是「收藏副本」才允许删除，避免把用户自己放在
+                    # 收藏目录里的原图当成副本删掉
+                    target = src
+                    origin = meta.get("src")
+                    if origin and self.fav_src.get(origin) == src:
+                        self.fav_src.pop(origin, None)
+                    self.fav_map.pop(src, None)
             else:
                 target = self.fav_src.pop(src, None)
-            if target:
-                self.fav_map.pop(target, None)
+                if target:
+                    self.fav_map.pop(target, None)
             self._save_fav()
             if target:
                 self._fav_index_remove(target)
-        # 只删除收藏夹里的那个目录项（硬链接 / 符号链接 / 副本），原始文件不受影响
-        if target and target != src and within(target, self.fav_dir):
+        # 副本删掉，原图不受影响（硬链接只是断一条链，符号链接删的是链接）
+        if target and within(target, self.fav_dir):
             try:
-                if os.path.exists(target) or os.path.islink(target):
+                if os.path.islink(target) or os.path.exists(target):
                     os.remove(target)
-            except OSError:
-                pass
+            except OSError as e:
+                log("remove favorite copy failed (%s): %s" % (target, e))
         return {"ok": True}
 
     @staticmethod
@@ -2182,6 +2365,9 @@ class Library:
                         if not (it.get("path") == path or within(it.get("path", ""), path))]
                 if len(kept) != len(items):
                     ent["items"] = kept
+                    # paths 与 items 同序，删完要一起重建，否则目录计数和
+                    # 子目录过滤用的 bisect 会落到错的位置
+                    ent["paths"] = [it["path"] for it in kept]
                     ent["_sorted"] = {}     # 排序缓存作废
                     ent["ts"] = time.time()
 
@@ -2221,12 +2407,13 @@ class Library:
                         fav_copy = fav_of
 
         # 源文件移走后，收藏夹里的硬链接/副本一并清理，避免收藏里留下已“删除”的条目
-        if fav_copy and fav_copy != path and within(fav_copy, self.fav_dir):
+        if fav_copy and within(fav_copy, self.fav_dir):
             try:
-                if os.path.exists(fav_copy):
+                if os.path.islink(fav_copy) or os.path.exists(fav_copy):
                     os.remove(fav_copy)
-            except OSError:
-                pass
+            except OSError as e:
+                log("remove favorite copy after delete failed (%s): %s" % (fav_copy, e))
+            self._fav_index_remove(fav_copy)   # 索引里的对应条目一起清，计数才跟着变
 
         with self.guard:
             self.dims.pop(path, None)
@@ -2260,9 +2447,15 @@ class Library:
 # 不需要登录态的接口。health 供启动脚本判断就绪，auth/status 用于前端探测身份。
 PUBLIC_API = {"/api/health", "/api/auth/status"}
 
-# 每个用户上次同步授权目录的时间，避免每个请求都打系统接口
-SINCE_UID_SYNC = {}
+# 每个用户上次同步授权目录的时间与结果：uid -> (ts, [个人目录])
+# 只存个人目录，绝不并回 Library.media_roots，否则 alice 的目录会出现在 bob 的相册里
+USER_ROOTS = {}
 UID_SYNC_TTL = 60
+
+# 管理员可以授权的路径范围：只认飞牛卷下的真实目录，
+# 挡掉 /、/etc、/home、/root、/tmp 以及应用自己的目录
+ROOT_PATH_RE = re.compile(r"^/vol\d+/([^/]+)(/.*)?$")
+APP_INTERNAL_RE = re.compile(r"(^|/)(@appdata|@appconf|@appmeta|@apptemp|@appcenter|@apphome)(/|$)")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2288,79 +2481,122 @@ class Handler(BaseHTTPRequestHandler):
                                 self.thumbs.base if self.thumbs else "")
 
     # ---------------- 身份与鉴权 ----------------
-    # 网关校验登录态后才转发请求，并把身份放进这几个头。应用不监听任何 TCP
-    # 端口，所以外部无法绕过网关直接伪造这些头。
-    def gateway_user(self):
-        uid = (self.headers.get("X-Trim-Userid") or "").strip()
-        if not uid.isdigit():
+    # 网关校验登录态后才转发请求，并把身份放进这几个头。应用只监听 Unix socket，
+    # 但 socket 文件本身是可以被本地进程连上的，所以「头」不能当唯一凭据：
+    # 再用 SO_PEERCRED 确认对端确实是网关（或 root / 本应用自己）。
+    peer_uids = None          # main() 注入：允许连 socket 的本地 uid 集合
+
+    def _peer_uid(self):
+        conn = getattr(self, "connection", None)
+        if conn is None or not hasattr(socket, "SO_PEERCRED"):
             return None
+        try:
+            if getattr(conn, "family", None) != socket.AF_UNIX:
+                return None
+        except Exception:
+            return None
+        try:
+            raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                  struct.calcsize("3i"))
+            _pid, uid, _gid = struct.unpack("3i", raw)
+            return uid
+        except OSError:
+            return None
+
+    def gateway_user(self):
+        uid_s = (self.headers.get("X-Trim-Userid") or "").strip()
+        if not uid_s.isdigit():
+            return None
+        uid = int(uid_s)
+        if uid <= 0:
+            return None
+        # 本地直连（绕过网关）的进程：认不出来就一律当作匿名
+        if self.peer_uids:
+            peer = self._peer_uid()
+            if peer is not None and peer not in self.peer_uids:
+                return None
+        if user_exists(uid) is False:
+            return None
+        # 管理员头只是线索，还要这个账号真在管理员组里
+        claimed = (self.headers.get("X-Trim-Isadmin") or "").strip().lower() == "true"
+        is_admin = bool(claimed and is_admin_uid(uid) is not False)
         return {
-            "uid": int(uid),
+            "uid": uid,
             "username": (self.headers.get("X-Trim-Username") or "").strip(),
-            "is_admin": (self.headers.get("X-Trim-Isadmin") or "").strip().lower() == "true",
+            "is_admin": is_admin,
         }
 
     def _require_user(self):
         u = self.gateway_user()
         if not u:
             raise PermissionError("未检测到飞牛登录态，请从飞牛桌面打开「瀑布相册」")
-        self._sync_user_roots(u)
         return u
 
-    def _sync_user_roots(self, user):
-        """把当前用户授权给本应用的目录并入媒体库。
+    def _user_roots(self, user):
+        """当前账号可见的根：公共目录 + 它自己的个人目录。
 
-        用户个人授权（pickUserFile）才能覆盖 /volN/<uid>/ 下的个人文件夹，
-        共享授权只认共享文件夹，所以两条路都要查。
+        /volN/<uid>/ 这类个人目录按属主过滤，别人的永远不进来。
         """
-        uid = user["uid"]
+        uid = int(user["uid"])
+        roots = [r for r in self.library.media_roots if root_owner(r) in (None, uid)]
+        for p in self._api_user_roots(uid):
+            if p not in roots:
+                roots.append(p)
+        return roots
+
+    def _api_user_roots(self, uid):
+        """向系统查询该账号的授权目录，带 TTL 缓存。个人目录只返回、不入全局。"""
         now = time.time()
-        if now - SINCE_UID_SYNC.get(uid, 0) < UID_SYNC_TTL:
-            return
-        SINCE_UID_SYNC[uid] = now
-        found = []
+        hit = USER_ROOTS.get(uid)
+        if hit and now - hit[0] < UID_SYNC_TTL:
+            return list(hit[1])
+        uid = int(uid)
+        personal = []
         ok, data = trim_api("trim.file.getUserAccessibleFolders", self.appname, {"uid": uid})
         if ok:
-            found += [p for p in (data.get("paths") or [])
-                      if isinstance(p, str) and os.path.isdir(p)]
+            for p in (data.get("paths") or []):
+                if not isinstance(p, str):
+                    continue
+                real = os.path.realpath(p)
+                if not os.path.isdir(real):
+                    continue
+                # 系统接口也把别人的目录带回来过，属主对不上直接丢
+                if root_owner(real) not in (None, uid):
+                    continue
+                personal.append(real)
+        # 共享授权是应用级的，所有账号都该看到，只把这类（无属主）并进全局
+        shared = []
         ok2, data2 = trim_api("trim.file.getSharedAccessibleFolders", self.appname)
         if ok2:
-            found += [p for p in (data2.get("paths") or [])
-                      if isinstance(p, str) and os.path.isdir(p)]
-        if not found:
-            return
-        merged = list(dict.fromkeys(list(self.library.media_roots) + found))
-        if merged != self.library.media_roots:
-            self.library.set_roots(merged)
+            for p in (data2.get("paths") or []):
+                if not isinstance(p, str):
+                    continue
+                real = os.path.realpath(p)
+                if os.path.isdir(real) and root_owner(real) is None:
+                    shared.append(real)
+        if shared:
+            merged = list(dict.fromkeys(list(self.library.media_roots) + shared))
+            if merged != self.library.media_roots:
+                self.library.set_roots(merged)
+        USER_ROOTS[uid] = (now, personal)
+        return list(personal)
 
     def _reload_roots(self):
-        """重新向系统查询授权目录并就地更新，返回结果供前端提示。"""
+        """重新向系统查询当前账号的授权目录，返回结果供前端提示。"""
         user = self.gateway_user() or {}
-        found = []
-        note = ""
-        ok, data = trim_api("trim.file.getUserAccessibleFolders", self.appname,
-                            {"uid": user.get("uid") or 0})
-        if ok:
-            found += [p for p in (data.get("paths") or [])
-                      if isinstance(p, str) and os.path.isdir(p)]
-        else:
-            note = str(data)
-        ok2, data2 = trim_api("trim.file.getSharedAccessibleFolders", self.appname)
-        if ok2:
-            found += [p for p in (data2.get("paths") or [])
-                      if isinstance(p, str) and os.path.isdir(p)]
-        elif not note:
-            note = str(data2)
-
-        merged = list(dict.fromkeys(list(self.library.media_roots) + found))
-        added = self.library.set_roots(merged) if merged else []
-        SINCE_UID_SYNC.pop(user.get("uid"), None)
+        uid = int(user.get("uid") or 0)
+        if not uid:
+            return {"ok": True, "roots": [], "added": [],
+                    "apiToken": bool(os.environ.get("TRIM_API_TOKEN")),
+                    "note": "未检测到登录态"}
+        USER_ROOTS.pop(uid, None)          # 强制下次重新查询
+        roots = self._user_roots(user)
         return {
             "ok": True,
-            "roots": self.library.media_roots,
-            "added": added,
+            "roots": roots,
+            "added": [],
             "apiToken": bool(os.environ.get("TRIM_API_TOKEN")),
-            "note": "" if (found or note == "") else note,
+            "note": "" if roots else "系统里还没有给本应用授权任何目录",
         }
 
     def _require_admin(self):
@@ -2368,6 +2604,37 @@ class Handler(BaseHTTPRequestHandler):
         if not u["is_admin"]:
             raise PermissionError("该操作需要管理员权限")
         return u
+
+    # ---------------- 路径守卫 ----------------
+    def _assert_not_app_internal(self, real):
+        """应用自己的目录不许当相册目录、更不许删。"""
+        for base in (self.data_dir, self.static_dir):
+            if base and within(real, base):
+                raise PermissionError("这是应用自己的目录，不能操作：" + real)
+        if APP_INTERNAL_RE.search(real.replace("\\", "/")):
+            raise PermissionError("飞牛系统目录不能当相册目录：" + real)
+
+    def _assert_authorizable(self, real, uid=None):
+        """管理员授权路径的准入检查：必须在 /volN 下、不是卷根、不是系统/应用目录。"""
+        real = os.path.realpath(real)
+        if "\x00" in real:
+            raise ValueError("非法路径")
+        m = ROOT_PATH_RE.match(real.replace("\\", "/"))
+        if not m:
+            raise ValueError("只能授权飞牛存储空间里的目录（/vol1、/vol2 …）：" + real)
+        name = m.group(1) or ""
+        if name.startswith("@") or name.startswith(".@#"):
+            raise ValueError("飞牛系统目录不能当相册目录：" + real)
+        # /vol2/1000 这种账号主目录本身也不许整根授权，避免把别人/自己的整个家目录暴露
+        depth = len([x for x in real.split("/") if x])
+        if depth < 3:
+            raise ValueError("请选择具体的文件夹，不要授权整个账号目录：" + real)
+        owner = root_owner(real)
+        if uid is not None and owner not in (None, int(uid)):
+            raise PermissionError("这个目录属于其他账号，不能授权：" + real)
+        self._assert_not_app_internal(real)
+        return real
+
 
     # ---------------- 基础输出 ----------------
     def log_message(self, fmt, *args):
@@ -2448,8 +2715,12 @@ class Handler(BaseHTTPRequestHandler):
             path, query = self._resolve_path()
             if path.startswith("/api/"):
                 if path not in PUBLIC_API:
-                    self._require_user()
-                self._api_get(path, query)
+                    user = self._require_user()
+                    # 整个请求线程都只看这个账号的根目录，is_allowed / 列表 / 预览都走它
+                    with self.library.request_scope(self._user_roots(user)):
+                        self._api_get(path, query)
+                else:
+                    self._api_get(path, query)
             else:
                 self._static(path)
         except PermissionError as e:
@@ -2474,8 +2745,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 payload = {}
             if path.startswith("/api/") and path not in PUBLIC_API:
-                self._require_user()
-            self._api_post(path, payload)
+                user = self._require_user()
+                with self.library.request_scope(self._user_roots(user)):
+                    self._api_post(path, payload)
+            else:
+                self._api_post(path, payload)
         except PermissionError as e:
             self._fail(403, str(e))
         except ValueError as e:
@@ -2490,25 +2764,25 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/health":
             # 该接口用于启动探测，不需要登录：只回状态与计数，不暴露目录路径
-            authed = bool(self.gateway_user())
+            authed = self.gateway_user()
             body = {"ok": True, "uptime": int(time.time() - self.started_at),
                     "pil": PIL_OK, "ffmpeg": bool(FFMPEG),
                     "pageSize": PAGE_SIZE,
                     "thumbs": self.thumbs.stats(),
-                    "rootCount": len(lib.media_roots)}
-            if authed:
-                body["roots"] = lib.media_roots
+                    "rootCount": len(self._user_roots(authed)) if authed else 0}
+            # 匿名探测只看得到「有几个根」，具体路径一律不下发
             return self._json(body)
 
         if path == "/api/auth/status":
             u = self.gateway_user()
+            roots = self._user_roots(u) if u else []
             return self._json({
                 "ok": True,
                 "authed": bool(u),
                 "isAdmin": bool(u and u["is_admin"]),
                 "username": (u or {}).get("username", ""),
-                "roots": lib.media_roots if u else [],
-                "rootCount": len(lib.media_roots) if u else 0,
+                "roots": roots,
+                "rootCount": len(roots),
                 "apiToken": bool(os.environ.get("TRIM_API_TOKEN")),
             })
 
@@ -2542,7 +2816,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/roots":
             roots = []
-            for r in lib.media_roots:
+            for r in lib.visible_roots():
                 roots.append({"name": os.path.basename(r) or r, "path": r, "favorites": False})
             if os.path.isdir(lib.fav_dir):
                 roots.append({"name": "我的收藏", "path": lib.fav_dir, "favorites": True})
@@ -2647,7 +2921,7 @@ class Handler(BaseHTTPRequestHandler):
         # 相册目录：文件选择器列不到某些个人目录（/volN/<uid>/），
         # 管理员可以直接填绝对路径。这是授权之外唯一的兜底入口。
         if path == "/api/roots":
-            self._require_admin()
+            admin = self._require_admin()
             data = load_settings(self.settings_file)
             cur = [str(p) for p in (data.get("roots") or [])]
             prev = list(cur)
@@ -2660,6 +2934,9 @@ class Handler(BaseHTTPRequestHandler):
                 drop = normcase(os.path.abspath(str(payload.get("remove"))))
                 cur = [p for p in cur if normcase(os.path.abspath(p)) != drop]
 
+            if len(cur) > 32:
+                return self._fail(400, "授权目录太多了，最多 32 个")
+
             clean = []
             for item in cur:
                 s = str(item or "").strip().rstrip("/")
@@ -2667,9 +2944,7 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if not s.startswith("/"):
                     return self._fail(400, "请填写绝对路径，例如 /vol2/1000/片")
-                real = os.path.realpath(s)
-                if real == "/" or real.startswith(("/proc", "/sys", "/dev", "/run")):
-                    return self._fail(400, "这个目录不能作为相册目录")
+                real = self._assert_authorizable(s, admin["uid"])
                 try:
                     st = os.stat(real)
                 except FileNotFoundError:
@@ -2690,10 +2965,11 @@ class Handler(BaseHTTPRequestHandler):
             old_manual = {normcase(p) for p in (prev or [])}
             keep = [p for p in lib.media_roots if normcase(p) not in old_manual]
             added = lib.set_roots(keep + clean)
+            # 回给前端的只放当前账号可见的根，别把别的账号的路径带出去
             return self._json({
                 "ok": True,
-                "roots": list(lib.media_roots),
-                "added": added,
+                "roots": self._user_roots(admin),
+                "added": [p for p in added if root_owner(p) in (None, admin["uid"])],
                 "settings": data,
             })
 
@@ -2789,6 +3065,9 @@ class Handler(BaseHTTPRequestHandler):
                 real = os.path.realpath(s)
                 if not lib.is_allowed(real):
                     return self._fail(403, "路径不在授权目录内：" + s)
+                self._assert_not_app_internal(real)
+                if root_owner(real) is not None and real.count("/") < 3:
+                    return self._fail(403, "不能删除整个账号目录：" + s)
                 clean.append(real)
             if not clean:
                 return self._fail(400, "没有可删除的项目")
@@ -2802,6 +3081,8 @@ class Handler(BaseHTTPRequestHandler):
         real = os.path.realpath(p)
         if not lib.is_allowed(real):
             return self._fail(403, "该路径不在授权目录内")
+        if path == "/api/delete":
+            self._assert_not_app_internal(real)
 
         if path == "/api/favorite":
             action = payload.get("action") or "add"
@@ -3343,10 +3624,43 @@ def main():
     try:
         if args.socket:
             srv = UnixHTTPServer(args.socket, Handler)
+            # socket 只给网关用：0660 + 给网关 worker 单独加一条 ACL。
+            # 应用账号不是 root，改不了 socket 的属组，但它是属主，可以设 ACL；
+            # 拿不到 ACL 时退回 0666，那时仍靠 SO_PEERCRED 把非网关进程挡在门外。
+            worker_uids, _worker_gids = gateway_worker_ids()
+            allowed = set(worker_uids)
+            allowed.add(0)
             try:
-                os.chmod(args.socket, 0o666)
-            except OSError:
+                allowed.add(os.getuid())
+            except Exception:
                 pass
+            Handler.peer_uids = allowed if worker_uids else None
+            mode = 0o660
+            acl_ok = bool(worker_uids)
+            try:
+                os.chmod(args.socket, mode)
+            except OSError as e:
+                log("socket chmod failed: %s" % e)
+            for uid in sorted(worker_uids):
+                try:
+                    if uid == os.getuid():
+                        continue
+                    r = subprocess.run(["setfacl", "-m", "u:%d:rw" % uid, args.socket],
+                                       capture_output=True, timeout=5)
+                    if r.returncode != 0:
+                        acl_ok = False
+                except Exception:
+                    acl_ok = False
+            if not acl_ok:
+                mode = 0o666
+                try:
+                    os.chmod(args.socket, mode)
+                except OSError:
+                    pass
+                log("socket ACL unavailable, fallback 0666 (peer check still on)")
+            log("socket %s mode %o | gateway workers %s | peer check %s" %
+                (args.socket, mode, sorted(worker_uids) or "unknown",
+                 "on" if Handler.peer_uids else "off"))
             log("listening on unix socket %s (prefix=%s)" % (args.socket, Handler.base_prefix))
 
             # 固定端口：桌面图标在新标签页直接打开 http://<NAS>:<port>/，前缀为空
