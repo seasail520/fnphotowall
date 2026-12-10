@@ -5,5 +5,11 @@
         "name": "fnphotowall"
       }
     ]
-  }
+  },
+  "api-scope": [
+    "trim.file.sharedAccess",
+    "trim.file.userAccess",
+    "trim.file.userAcl",
+    "trim.file.path"
+  ]
 }

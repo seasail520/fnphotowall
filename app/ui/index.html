@@ -65,8 +65,9 @@
             <rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="M21 15.5l-4.5-4.2L9 19"/>
           </svg>
         </div>
-        <p>还没有找到照片</p>
-        <span>请在「应用设置 - 授权目录」中把相册文件夹授权给本应用</span>
+        <p id="emptyTitle">还没有找到照片</p>
+        <span id="emptyHint">请在「应用设置 - 授权目录」中把相册文件夹授权给本应用</span>
+        <button class="empty-btn" id="authPick" hidden>选择相册文件夹</button>
       </div>
     </section>
 
@@ -308,6 +309,16 @@
       <button class="round-btn small dark-hover" id="setClose" aria-label="关闭">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
+    </div>
+
+    <div class="set-group">
+      <div class="set-title"><span>主页显示数量</span><b id="colsNow">适中 · 3 列</b></div>
+      <p class="set-desc">手机端瀑布流每行显示几张图片。选择后立即生效；在主页双指捏合也能随时调节。</p>
+      <div class="seg" id="colsOptions">
+        <button data-cols="2">较少 · 2 列</button>
+        <button data-cols="3">适中 · 3 列</button>
+        <button data-cols="4">较多 · 4 列</button>
+      </div>
     </div>
 
     <div class="set-group">

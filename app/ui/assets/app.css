@@ -425,6 +425,22 @@ img, video { display: block; max-width: 100%; }
 .empty-art svg { width: 26px; height: 26px; }
 .empty p { margin: 0; font-size: 15px; color: var(--text); font-weight: 600; }
 .empty span { font-size: 12.5px; max-width: 420px; line-height: 1.6; }
+.empty-btn {
+  margin-top: 10px;
+  padding: 9px 20px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, .07);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .18s ease, transform .18s ease;
+}
+.empty-btn:hover { background: rgba(255, 255, 255, .12); }
+.empty-btn:active { transform: scale(.97); }
+.empty-btn:disabled { opacity: .55; cursor: default; }
+.empty-btn[hidden] { display: none; }
 
 /* ---------------- 底部 docks ---------------- */
 .dock {
@@ -1205,6 +1221,35 @@ html[data-theme="light"] .path-item.is-on {
 }
 html[data-theme="light"] .pi-meta { color: #1f9c86; }
 html[data-theme="light"] .pi-radio { border-color: rgba(17, 20, 28, .28); }
+
+/* 手填相册目录 */
+.root-add { display: flex; gap: 8px; margin-top: 10px; }
+.root-add input {
+  flex: 1 1 auto; min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, .1);
+  background: rgba(255, 255, 255, .04);
+  color: var(--fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+.root-add input:focus { outline: none; border-color: var(--accent); }
+.root-add .btn { flex: 0 0 auto; }
+.path-item .pi-drop {
+  flex: 0 0 auto;
+  width: 22px; height: 22px;
+  display: grid; place-items: center;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+.path-item .pi-drop:hover { background: rgba(255, 90, 90, .16); color: #ff8080; }
+html[data-theme="light"] .root-add input { background: #fff; border-color: rgba(17, 20, 28, .12); }
 
 /* 原图按钮与四按钮 dock */
 #vOrig.is-on { color: var(--mint); }

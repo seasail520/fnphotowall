@@ -1,11 +1,26 @@
 #!/bin/bash
 #
-# 卸载后：结束残留进程。用户数据（缩略图缓存、收藏记录）默认保留在 TRIM_PKGVAR，
-# 由飞牛在卸载时按系统策略清理。
+# 卸载后：按用户在卸载向导里的选择清理数据。
+#
+# 数据安全约定（改这个脚本前请先读）：
+#   1. 只有向导里**明确确认**（wizard_confirm=yes）并且不是「保留数据」时才删。
+#      读不到值一律按「保留」处理，绝不误删。
+#   2. 只删应用自己的目录（/vol*/@appdata/… 与 /vol*/@appshare/… 下的缓存），
+#      相册目录里只可能命中 .fnphotowall_cache 这个隐藏缓存目录，别的文件一律不碰。
+#   3. 路径必须校验过才 rm -rf：空串、/、/vol1 这类短路径直接跳过。
 
-PID_FILE="${TRIM_PKGVAR}/app.pid"
-if [ -r "${PID_FILE}" ]; then
-    pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+set -u
+
+MODE="${wizard_data_mode:-keep}"
+CONFIRM="${wizard_confirm:-no}"
+VAR_DIR="${TRIM_PKGVAR:-}"
+DEST="${TRIM_APPDEST:-}"
+SHARE_DIRS="${TRIM_DATA_SHARE_PATHS:-}"
+
+# ---------- 残留进程与 socket ----------
+PID_FILE="${VAR_DIR}/app.pid"
+if [ -n "${VAR_DIR}" ] && [ -r "${PID_FILE}" ]; then
+    pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
     if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
         kill -TERM "${pid}" 2>/dev/null
         sleep 1
@@ -13,7 +28,68 @@ if [ -r "${PID_FILE}" ]; then
     fi
     rm -f "${PID_FILE}"
 fi
+[ -n "${DEST}" ] && rm -f "${DEST}/app.sock" 2>/dev/null
 
-rm -f "${TRIM_APPDEST}/app.sock" 2>/dev/null
+# ---------- 工具函数 ----------
+# 只允许删除卷上的应用目录，挡住空串、/、/vol1 这类误伤
+is_safe_dir() {
+    case "$1" in
+        /vol*/@appdata/*|/vol*/@appshare/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+safe_rm_dir() {
+    [ -n "${1:-}" ] || return 0
+    if is_safe_dir "$1"; then
+        rm -rf -- "$1"
+    fi
+}
+
+clear_thumbs() {
+    # 默认缓存位置：应用数据目录下的 thumbs
+    [ -n "${VAR_DIR}" ] && rm -rf -- "${VAR_DIR}/thumbs" 2>/dev/null
+
+    # 共享目录里可选的缓存位置（设置里切过才会存在）
+    for d in ${SHARE_DIRS}; do
+        [ -n "${d}" ] && safe_rm_dir "${d}/thumb-cache"
+    done
+
+    # 相册目录内的隐藏缓存（设置里选过「所在磁盘」才会生成）
+    if [ -n "${VAR_DIR}" ] && [ -r "${VAR_DIR}/settings.json" ]; then
+        grep -o '"/vol[^"]*"' "${VAR_DIR}/settings.json" 2>/dev/null \
+            | tr -d '"' \
+            | while read -r p; do
+                safe_rm_dir "${p}/.fnphotowall_cache"
+            done
+    fi
+}
+
+# ---------- 主逻辑 ----------
+if [ "${CONFIRM}" != "yes" ] || [ "${MODE}" = "keep" ]; then
+    echo "uninstall: 保留应用数据（mode=${MODE}, confirm=${CONFIRM}）"
+    exit 0
+fi
+
+case "${MODE}" in
+    thumbs)
+        clear_thumbs
+        echo "uninstall: 已清空缩略图缓存，收藏与设置保留"
+        ;;
+    all)
+        clear_thumbs
+        if [ -n "${VAR_DIR}" ] && is_safe_dir "${VAR_DIR}" && [ -d "${VAR_DIR}" ]; then
+            # 收藏、设置、索引、日志一并清掉，只留空目录交给平台回收
+            rm -rf -- "${VAR_DIR}"/* "${VAR_DIR}"/.[!.]* 2>/dev/null
+        fi
+        for d in ${SHARE_DIRS}; do
+            [ -n "${d}" ] && safe_rm_dir "${d}/thumb-cache"
+        done
+        echo "uninstall: 已清空全部应用数据（收藏、设置、缩略图）"
+        ;;
+    *)
+        echo "uninstall: 未知的处理方式 ${MODE}，按保留处理"
+        ;;
+esac
 
 exit 0

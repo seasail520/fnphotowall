@@ -71,9 +71,9 @@ start_process() {
 
     rm -f "${SOCK_FILE}"
 
-    # 固定端口：飞牛会注入 TRIM_SERVICE_PORT，未注入时用 manifest 里声明的 8897
-    PORT="${TRIM_SERVICE_PORT:-8897}"
-    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --port \"${PORT}\" --host \"0.0.0.0\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
+    # 只监听 Unix Socket，由飞牛统一网关校验登录态后转发。
+    # 不再监听任何 TCP 端口：独立端口等同于无鉴权入口，审核要求鉴权或走网关。
+    ARGS="\"${SERVER}\" --socket \"${SOCK_FILE}\" --static \"${TRIM_APPDEST}/ui\" --data \"${TRIM_PKGVAR}\" --etc \"${TRIM_PKGETC}\" --log \"${LOG_FILE}\" --appname \"${TRIM_APPNAME}\""
 
     if [ "$(id -u)" = "0" ] && [ -n "${TRIM_USERNAME}" ] && command -v runuser >/dev/null 2>&1; then
         CMD="runuser -u ${TRIM_USERNAME} -- ${PY} ${ARGS}"
@@ -89,8 +89,8 @@ start_process() {
     local real=""
     local i=0
     while [ $i -lt 20 ]; do
-        # 只认命令行首词为 python 的进程：runuser/sudo 的 cmdline 里也带 python 路径
-        real=$(ps -eo pid=,args= 2>/dev/null | awk '/server\/photowall\.py/ && $2 ~ /python/ {print $1; exit}')
+        # 只认「命令行以 python 开头」的那个进程：runuser/sudo 的 cmdline 里也带 python 路径
+        real=$(pgrep -f "^[^ ]*python3? .*server/photowall\.py" 2>/dev/null | head -n 1)
         [ -n "${real}" ] && break
         sleep 0.3
         i=$((i + 1))
@@ -137,6 +137,19 @@ stop_process() {
         fi
         rm -f "${PID_FILE}"
     fi
+
+    # 兜底：PID 文件缺失或记的是 wrapper 时，按命令行把真正的服务进程找出来
+    for stale in $(pgrep -f "^[^ ]*python3? .*server/photowall\.py" 2>/dev/null); do
+        kill -TERM "${stale}" >> "${LOG_FILE}" 2>&1
+    done
+    local wait_n=0
+    while pgrep -f "^[^ ]*python3? .*server/photowall\.py" >/dev/null 2>&1 && [ $wait_n -lt 8 ]; do
+        sleep 1
+        wait_n=$((wait_n + 1))
+    done
+    for stale in $(pgrep -f "^[^ ]*python3? .*server/photowall\.py" 2>/dev/null); do
+        kill -KILL "${stale}" 2>/dev/null
+    done
 
     rm -f "${SOCK_FILE}"
     return 0

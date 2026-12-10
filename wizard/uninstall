@@ -1,0 +1,68 @@
+[
+  {
+    "stepTitle": "卸载前确认：应用数据如何处理",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "卸载只会移除应用本体，<b>相册目录里的照片和视频不会被删除</b>。这里选择的是应用自己的数据：缩略图缓存、收藏记录、设置。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_data_mode",
+        "label": "选择数据处理方式",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留数据（收藏、设置、缩略图都留着，重新安装后直接继续用）",
+            "value": "keep"
+          },
+          {
+            "label": "清空缩略图（保留收藏与设置；重装后缩略图需重新生成，耗时较长）",
+            "value": "thumbs"
+          },
+          {
+            "label": "清空全部数据（收藏、设置、缩略图一并删除，不可恢复）",
+            "value": "all"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择数据处理方式"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "stepTitle": "请再次确认",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "清空缩略图后，重新安装应用时要重新生成缩略图。十几万张照片可能要跑几个小时，期间浏览会偏慢。<br>清空全部数据会同时删除收藏记录与设置，<b>无法恢复</b>。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_confirm",
+        "label": "确认按上一步的选择执行？",
+        "initValue": "no",
+        "options": [
+          {
+            "label": "确认执行（清空操作不可恢复）",
+            "value": "yes"
+          },
+          {
+            "label": "不，先保留数据",
+            "value": "no"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择是否确认执行"
+          }
+        ]
+      }
+    ]
+  }
+]

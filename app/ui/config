@@ -2,12 +2,23 @@
     ".url": {
         "fnphotowall.Application": {
             "title": "瀑布相册",
+            "desc": "瀑布相册",
             "icon": "images/icon_{0}.png",
-            "type": "url",
+            "type": "iframe",
+            "microApp": true,
             "protocol": "http",
-            "port": "8897",
-            "url": "/",
-            "allUsers": true
+            "port": "",
+            "gatewaySocket": "app.sock",
+            "gatewayPrefix": "/app/fnphotowall",
+            "url": "/app/fnphotowall/",
+            "width": 1280,
+            "height": 820,
+            "allUsers": true,
+            "control": {
+                "portPerm": "hidden",
+                "pathPerm": "hidden",
+                "fullUrlPerm": "hidden"
+            }
         }
     }
 }

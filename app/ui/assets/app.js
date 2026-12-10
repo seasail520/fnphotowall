@@ -104,6 +104,8 @@
       this.el = el;
       this.opts = Object.assign({ minCol: 280, maxCols: 6, gap: 12 }, opts || {});
       this.cards = [];
+      // 手机端固定列数（由「主页显示数量」设置 / 双指捏合调节），0 表示按宽度自适应
+      this.fixedCols = 0;
       this.el.classList.add('measuring');
       this._timer = 0;
       window.addEventListener('resize', () => this.schedule(), { passive: true });
@@ -119,6 +121,10 @@
     }
     columns(width) {
       const w = window.innerWidth || width;
+      // 窄屏（手机）用固定列数，三档 2/3/4 由设置或捏合手势决定
+      if (this.fixedCols && w <= 720) {
+        return clamp(this.fixedCols, 2, 4);
+      }
       let base = this.opts.minCol;
       if (w <= 480) base = 152;
       else if (w <= 720) base = 176;
@@ -454,11 +460,122 @@
     }
   }
 
+  /* ---------- 主页显示数量（手机端列数） ---------- */
+  const COLS_KEY = 'fnphotowall.cols';
+  const COLS_MIN = 2;
+  const COLS_MAX = 4;
+  const COLS_TXT = { 2: '较少 · 2 列', 3: '适中 · 3 列', 4: '较多 · 4 列' };
+  let serverCols = 0;   // 服务端保存的值，仅在本地没有记录时作为初始值
+  // 这个标志要在任何写入 localStorage 之前定下来，否则首屏写一次默认值
+  // 就会被当成「用户已经选过」，服务端保存的档位再也读不进来
+  let colsFromLocal = false;
+  try { colsFromLocal = !!Number(localStorage.getItem(COLS_KEY) || 0); } catch (e) {}
+
+  function clampCols(n) {
+    const v = Math.round(Number(n) || 0);
+    return v < COLS_MIN ? COLS_MIN : (v > COLS_MAX ? COLS_MAX : v);
+  }
+
+  function getCols() {
+    let v = 0;
+    try { v = Number(localStorage.getItem(COLS_KEY) || 0); } catch (e) {}
+    if (!v) v = serverCols || 3;
+    return clampCols(v);
+  }
+
+  function paintCols(n) {
+    const now = $('#colsNow');
+    if (now) now.textContent = COLS_TXT[n] || COLS_TXT[3];
+    $$('#colsOptions button').forEach(b => {
+      b.classList.toggle('is-on', Number(b.dataset.cols) === n);
+    });
+  }
+
+  // 立即生效：只改内存里的布局参数 + 存本地，不依赖网络
+  function applyCols(n, opts) {
+    const v = clampCols(n);
+    if (opts && opts.user) colsFromLocal = true;
+    grids.photo.fixedCols = v;
+    grids.video.fixedCols = v;
+    paintCols(v);
+    try { localStorage.setItem(COLS_KEY, String(v)); } catch (e) {}
+    if (!opts || opts.relayout !== false) relayoutAll();
+    return v;
+  }
+
+  // 设置面板 / 捏合手势共用：本机立刻生效，服务端保存一份（非管理员写不进去也不影响）
+  function setCols(n) {
+    const v = applyCols(n, { user: true });
+    post('/api/settings', { columns: v }).then(r => {
+      if (r && r.settings) serverCols = Number(r.settings.columns) || v;
+    }).catch(() => {});
+    return v;
+  }
+
+  /* ---------- 双指捏合调节列数 ---------- */
+  // 向内捏合（两指靠近）→ 多一列（图片变小、每屏更多）
+  // 向外张开（两指分开）→ 少一列（图片变大、每屏更少）
+  function setupPinchCols() {
+    let on = false;
+    let startDist = 0;
+    let fired = false;
+    const dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+
+    const blocked = () => state.viewer.open || sel.on ||
+      settingsEl.classList.contains('is-open') ||
+      modalEl.classList.contains('is-open') ||
+      searchEl.folderView.classList.contains('is-searching');
+
+    document.body.addEventListener('touchstart', e => {
+      if (e.touches.length !== 2) { on = false; return; }
+      if (state.view !== 'photo' && state.view !== 'video') { on = false; return; }
+      if (blocked()) { on = false; return; }
+      on = true;
+      fired = false;
+      startDist = dist(e.touches);
+    }, { passive: true });
+
+    document.body.addEventListener('touchmove', e => {
+      if (!on || e.touches.length !== 2) return;
+      // 两指手势归我们处理，避免浏览器把页面整体缩放
+      if (e.cancelable) e.preventDefault();
+      if (fired || !startDist) return;
+      const d = dist(e.touches);
+      if (!d) return;
+      const ratio = d / startDist;
+      if (ratio <= 0.75) bump(1);
+      else if (ratio >= 1.33) bump(-1);
+    }, { passive: false });
+
+    const stop = e => { if (!e.touches || e.touches.length < 2) on = false; };
+    document.body.addEventListener('touchend', stop, { passive: true });
+    document.body.addEventListener('touchcancel', stop, { passive: true });
+
+    function bump(dir) {
+      fired = true;              // 一次手势只调一档
+      const cur = getCols();
+      const next = clampCols(cur + dir);
+      if (next === cur) {
+        toast(dir > 0 ? '已经是最多 ' + COLS_MAX + ' 列' : '已经是最少 ' + COLS_MIN + ' 列');
+        return;
+      }
+      setCols(next);
+      toast('每行 ' + next + ' 张');
+    }
+  }
+
   async function refreshSettings() {
     try {
       const d = await api('/api/settings');
       renderCacheInfo(d.cache);
       renderCacheDirs(d.cacheDirs);
+      const saved = Number((d.settings && d.settings.columns) || 0);
+      if (saved) {
+        serverCols = clampCols(saved);
+        // 本机已经选过就以本机为准，避免多设备互相覆盖
+        if (!colsFromLocal) applyCols(serverCols, { relayout: false });
+      }
+      paintCols(getCols());
     } catch (e) {
       $('#cacheUsed').textContent = '读取失败';
     }
@@ -543,6 +660,13 @@
   $('#btnSettings').addEventListener('click', openSettings);
   $('#setClose').addEventListener('click', closeSettings);
   settingsEl.addEventListener('click', e => { if (e.target === settingsEl) closeSettings(); });
+
+  $$('#colsOptions button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const n = setCols(Number(btn.dataset.cols));
+      toast('主页改为每行 ' + n + ' 张');
+    });
+  });
 
   $$('#cacheOptions button').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -831,7 +955,7 @@
       });
       f.offset += data.items.length;
       if (f.offset >= f.total || !data.items.length) f.done = true;
-      if (!f.total) $('#empty-' + kind).hidden = false;
+      if (!f.total) { $('#empty-' + kind).hidden = false; syncAuthUI(); }
       updateSubtitle();
       await appendCards(kind, data.items, startIndex, false);
       f.ready = true;
@@ -2459,10 +2583,127 @@
     return false;
   }
 
+  /* ---------------- 授权与目录 ---------------- */
+  // 应用不再开放独立端口，所有请求都经飞牛统一网关进来。这里只负责把
+  // 「有没有登录态、有没有授权目录」反映到界面上，鉴权本身在服务端做。
+  const auth = { authed: false, admin: false, rootCount: 0, token: false, checked: false };
+
+  async function loadAuthState() {
+    try {
+      const r = await fetch(BASE + '/api/auth/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      auth.authed = !!j.authed;
+      auth.admin = !!j.isAdmin;
+      auth.rootCount = j.rootCount || 0;
+      auth.token = !!j.apiToken;
+    } catch (e) {
+      auth.authed = false;
+    }
+    auth.checked = true;
+    syncAuthUI();
+    return auth;
+  }
+
+  function syncAuthUI() {
+    const btn = $('#authPick');
+    const title = $('#emptyTitle');
+    const hint = $('#emptyHint');
+    if (!btn) return;
+    const noRoot = auth.rootCount === 0;
+    btn.hidden = !(noRoot && auth.authed && auth.admin);
+    if (!noRoot) return;
+    if (!auth.authed) {
+      if (title) title.textContent = '需要通过飞牛访问';
+      if (hint) hint.textContent = '请从飞牛桌面的「瀑布相册」图标进入。直接打开链接不会被网关放行。';
+    } else if (auth.admin) {
+      if (title) title.textContent = '还没有授权相册文件夹';
+      if (hint) hint.textContent = '点下面的按钮，在「我的文件」里选相册文件夹。如果里面看不到照片所在的位置（例如别的账号的目录），去底部「设置」里手动填写绝对路径，比如 /vol2/1000/片。';
+    } else {
+      if (title) title.textContent = '还没有授权相册文件夹';
+      if (hint) hint.textContent = '相册目录需要由文件的主人授权：请用存放照片的账号打开本应用并选择文件夹。';
+    }
+  }
+
+  // 调用飞牛的文件选择器，把管理员选的目录授权给本应用
+  async function pickSharedFolder() {
+    const btn = $('#authPick');
+    const label = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '正在打开…'; }
+    try {
+      const mod = await import(BASE + '/assets/trim-app.js');
+      const TrimApp = mod.TrimApp || mod.default;
+      const sdk = new TrimApp({ debug: false });
+      const sidebarGroup = ['myFiles', 'otherShare', 'favorites'];
+      const opts = {
+        appName: 'fnphotowall',
+        directory: true,
+        sidebarGroup: sidebarGroup,
+        redirectUri: BASE + '/callback.html',
+        state: 'pick-' + Date.now(),
+      };
+
+      // 授权页要开在独立窗口或顶层。开在微应用的 iframe 里会被宿主的
+      // frame 策略拦掉，表现就是点了没反应、或者停在一个空白页。
+      const openAuth = (url) => {
+        // 优先新窗口：授权完 callback 能 postMessage 回来，飞牛桌面也不会被顶掉
+        let w = null;
+        try { w = window.open(url, 'fnphotowall-auth', 'width=1000,height=760'); } catch (e) { w = null; }
+        if (w) return true;
+        try {
+          const top = window.top || window;
+          top.location.assign(url);
+          return true;
+        } catch (e) {
+          return false;
+        }
+      };
+
+      // 首选 SDK 拼 URL（参数名以它为准），失败再手拼兜底
+      let url = '';
+      try {
+        url = await Promise.race([
+          sdk.buildAppAuthUrl('pickUserFile', opts),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2000)),
+        ]);
+      } catch (e) {
+        url = '';
+      }
+      if (!url) {
+        // 系统路由是连字符形式：/app-auth/pick-user-file
+        const u = new URL('/app-auth/pick-user-file', location.origin);
+        u.searchParams.set('appName', opts.appName);
+        u.searchParams.set('directory', 'true');
+        u.searchParams.set('redirectUri', opts.redirectUri);
+        u.searchParams.set('state', opts.state);
+        u.searchParams.set('sidebarGroup', sidebarGroup.join(','));
+        url = u.toString();
+      }
+      if (!openAuth(url)) throw new Error('浏览器拦截了新窗口，请允许弹窗后重试');
+    } catch (e) {
+      toast('无法打开授权选择器：' + e.message, true);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = label || '选择相册文件夹'; syncAuthUI(); }
+    }
+  }
+
   function boot() {
     document.body.dataset.view = 'photo';
     applyTheme(getTheme());
+    // 列数要在首屏渲染前定好，否则第一批卡片会按桌面自适应列数排一次再重排
+    applyCols(getCols(), { relayout: false });
     setView('photo');
+    loadAuthState();
+    const pickBtn = $('#authPick');
+    if (pickBtn) pickBtn.addEventListener('click', pickSharedFolder);
+    setupPinchCols();
+    // 本地没记录时，用服务端保存的档位（换设备/重装后仍然记得）
+    api('/api/settings').then(d => {
+      const saved = Number((d.settings && d.settings.columns) || 0);
+      if (!saved) return;
+      serverCols = clampCols(saved);
+      if (!colsFromLocal) applyCols(serverCols);
+    }).catch(() => {});
     loadCounts();
     loadFeed('photo', true);
     setupInfinite('photo');
@@ -2473,6 +2714,16 @@
 
     // 从超清页返回时恢复现场
     restoreFromQuery();
+
+    // 授权页在新窗口里完成后会 postMessage 回来，这里直接刷新，不用手动重进
+    window.addEventListener('message', e => {
+      if (e.origin !== location.origin) return;
+      if (!e.data || e.data.type !== 'fnphotowall:auth-result') return;
+      loadAuthState();
+      loadCounts();
+      loadFeed('photo', true);
+      loadFeed('video', true);
+    });
 
     // 从后台切回、窗口尺寸变化、页面从缓存恢复时，都重排一次
     window.addEventListener('load', relayoutAll);

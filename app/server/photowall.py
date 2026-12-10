@@ -1159,6 +1159,30 @@ class Library:
             roots.append(self.fav_dir)
         return roots
 
+    def set_roots(self, paths):
+        """授权变化后就地更新根目录，不需要重启进程。
+        返回新增的根，供调用方决定是否立即扫描。"""
+        cleaned = [os.path.realpath(p) for p in paths if os.path.isdir(p)]
+        uniq = []
+        for r in cleaned:
+            if any(within(r, u) for u in uniq):
+                continue
+            uniq = [u for u in uniq if not within(u, r)]
+            uniq.append(r)
+        with self.guard:
+            old = list(self.media_roots)
+            self.media_roots = uniq
+            added = [r for r in uniq if r not in old]
+            for r in added:
+                self.index.pop(r, None)      # 新根还没有索引，等扫描
+        if added:
+            log("roots updated: %r (+%d)" % (uniq, len(added)))
+            try:
+                self.warmup()
+            except Exception as e:
+                log("warmup after set_roots failed: %s" % e)
+        return added
+
     def is_allowed(self, path):
         real = os.path.realpath(path)
         for r in self.all_roots():
@@ -2233,6 +2257,14 @@ class Library:
 # HTTP 处理
 # --------------------------------------------------------------------------
 
+# 不需要登录态的接口。health 供启动脚本判断就绪，auth/status 用于前端探测身份。
+PUBLIC_API = {"/api/health", "/api/auth/status"}
+
+# 每个用户上次同步授权目录的时间，避免每个请求都打系统接口
+SINCE_UID_SYNC = {}
+UID_SYNC_TTL = 60
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "fnPhotowall/1.0"
@@ -2246,6 +2278,7 @@ class Handler(BaseHTTPRequestHandler):
     data_dir = ""
     share_paths = []
     preloader = None
+    appname = "fnphotowall"
     started_at = time.time()
 
     def _cache_dirs(self):
@@ -2253,6 +2286,88 @@ class Handler(BaseHTTPRequestHandler):
                                 self.library.media_roots if self.library else [],
                                 self.share_paths,
                                 self.thumbs.base if self.thumbs else "")
+
+    # ---------------- 身份与鉴权 ----------------
+    # 网关校验登录态后才转发请求，并把身份放进这几个头。应用不监听任何 TCP
+    # 端口，所以外部无法绕过网关直接伪造这些头。
+    def gateway_user(self):
+        uid = (self.headers.get("X-Trim-Userid") or "").strip()
+        if not uid.isdigit():
+            return None
+        return {
+            "uid": int(uid),
+            "username": (self.headers.get("X-Trim-Username") or "").strip(),
+            "is_admin": (self.headers.get("X-Trim-Isadmin") or "").strip().lower() == "true",
+        }
+
+    def _require_user(self):
+        u = self.gateway_user()
+        if not u:
+            raise PermissionError("未检测到飞牛登录态，请从飞牛桌面打开「瀑布相册」")
+        self._sync_user_roots(u)
+        return u
+
+    def _sync_user_roots(self, user):
+        """把当前用户授权给本应用的目录并入媒体库。
+
+        用户个人授权（pickUserFile）才能覆盖 /volN/<uid>/ 下的个人文件夹，
+        共享授权只认共享文件夹，所以两条路都要查。
+        """
+        uid = user["uid"]
+        now = time.time()
+        if now - SINCE_UID_SYNC.get(uid, 0) < UID_SYNC_TTL:
+            return
+        SINCE_UID_SYNC[uid] = now
+        found = []
+        ok, data = trim_api("trim.file.getUserAccessibleFolders", self.appname, {"uid": uid})
+        if ok:
+            found += [p for p in (data.get("paths") or [])
+                      if isinstance(p, str) and os.path.isdir(p)]
+        ok2, data2 = trim_api("trim.file.getSharedAccessibleFolders", self.appname)
+        if ok2:
+            found += [p for p in (data2.get("paths") or [])
+                      if isinstance(p, str) and os.path.isdir(p)]
+        if not found:
+            return
+        merged = list(dict.fromkeys(list(self.library.media_roots) + found))
+        if merged != self.library.media_roots:
+            self.library.set_roots(merged)
+
+    def _reload_roots(self):
+        """重新向系统查询授权目录并就地更新，返回结果供前端提示。"""
+        user = self.gateway_user() or {}
+        found = []
+        note = ""
+        ok, data = trim_api("trim.file.getUserAccessibleFolders", self.appname,
+                            {"uid": user.get("uid") or 0})
+        if ok:
+            found += [p for p in (data.get("paths") or [])
+                      if isinstance(p, str) and os.path.isdir(p)]
+        else:
+            note = str(data)
+        ok2, data2 = trim_api("trim.file.getSharedAccessibleFolders", self.appname)
+        if ok2:
+            found += [p for p in (data2.get("paths") or [])
+                      if isinstance(p, str) and os.path.isdir(p)]
+        elif not note:
+            note = str(data2)
+
+        merged = list(dict.fromkeys(list(self.library.media_roots) + found))
+        added = self.library.set_roots(merged) if merged else []
+        SINCE_UID_SYNC.pop(user.get("uid"), None)
+        return {
+            "ok": True,
+            "roots": self.library.media_roots,
+            "added": added,
+            "apiToken": bool(os.environ.get("TRIM_API_TOKEN")),
+            "note": "" if (found or note == "") else note,
+        }
+
+    def _require_admin(self):
+        u = self._require_user()
+        if not u["is_admin"]:
+            raise PermissionError("该操作需要管理员权限")
+        return u
 
     # ---------------- 基础输出 ----------------
     def log_message(self, fmt, *args):
@@ -2332,6 +2447,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path, query = self._resolve_path()
             if path.startswith("/api/"):
+                if path not in PUBLIC_API:
+                    self._require_user()
                 self._api_get(path, query)
             else:
                 self._static(path)
@@ -2356,6 +2473,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(body.decode("utf-8") or "{}")
             except Exception:
                 payload = {}
+            if path.startswith("/api/") and path not in PUBLIC_API:
+                self._require_user()
             self._api_post(path, payload)
         except PermissionError as e:
             self._fail(403, str(e))
@@ -2370,26 +2489,53 @@ class Handler(BaseHTTPRequestHandler):
         lib = self.library
 
         if path == "/api/health":
-            return self._json({"ok": True, "uptime": int(time.time() - self.started_at),
-                               "pil": PIL_OK, "ffmpeg": bool(FFMPEG),
-                               "pageSize": PAGE_SIZE,
-                               "thumbs": self.thumbs.stats(),
-                               "roots": lib.media_roots})
+            # 该接口用于启动探测，不需要登录：只回状态与计数，不暴露目录路径
+            authed = bool(self.gateway_user())
+            body = {"ok": True, "uptime": int(time.time() - self.started_at),
+                    "pil": PIL_OK, "ffmpeg": bool(FFMPEG),
+                    "pageSize": PAGE_SIZE,
+                    "thumbs": self.thumbs.stats(),
+                    "rootCount": len(lib.media_roots)}
+            if authed:
+                body["roots"] = lib.media_roots
+            return self._json(body)
+
+        if path == "/api/auth/status":
+            u = self.gateway_user()
+            return self._json({
+                "ok": True,
+                "authed": bool(u),
+                "isAdmin": bool(u and u["is_admin"]),
+                "username": (u or {}).get("username", ""),
+                "roots": lib.media_roots if u else [],
+                "rootCount": len(lib.media_roots) if u else 0,
+                "apiToken": bool(os.environ.get("TRIM_API_TOKEN")),
+            })
+
+        if path == "/api/auth/reload":
+            # 管理员在授权页确认后调用：重新向系统拉一次授权目录，就地更新
+            self._require_admin()
+            return self._json(self._reload_roots())
 
         if path == "/api/preload":
             return self._json({"ok": True, "status": self.preloader.status()})
 
         if path == "/api/cache":
-            # 查看缓存用量；?prune=1 立即执行一次清理
+            # 查看缓存用量；?prune=1 立即执行一次清理（清理是写操作，限管理员）
             if self._qp(query, "prune") == "1":
+                self._require_admin()
                 result = self.thumbs.prune()
                 return self._json({"ok": True, "prune": result, "stats": self.thumbs.stats()})
             return self._json({"ok": True, "stats": self.thumbs.stats()})
 
         if path == "/api/settings":
+            merged = load_settings(self.settings_file)
+            # 界面只用到显示档位与缓存设置；目录路径不再下发给前端，
+            # 手填相册目录的入口已移除，路径对普通用户没有用处。
+            merged.pop("roots", None)
             return self._json({
                 "ok": True,
-                "settings": load_settings(self.settings_file),
+                "settings": merged,
                 "cache": self.thumbs.stats(),
                 "cacheDirs": self._cache_dirs(),
             })
@@ -2494,8 +2640,66 @@ class Handler(BaseHTTPRequestHandler):
     def _api_post(self, path, payload):
         lib = self.library
 
-        # 设置项不针对具体文件，先处理
+        if path == "/api/auth/reload":
+            self._require_admin()
+            return self._json(self._reload_roots())
+
+        # 相册目录：文件选择器列不到某些个人目录（/volN/<uid>/），
+        # 管理员可以直接填绝对路径。这是授权之外唯一的兜底入口。
+        if path == "/api/roots":
+            self._require_admin()
+            data = load_settings(self.settings_file)
+            cur = [str(p) for p in (data.get("roots") or [])]
+            prev = list(cur)
+
+            if isinstance(payload.get("roots"), list):
+                cur = payload.get("roots")
+            elif payload.get("add"):
+                cur = cur + [payload.get("add")]
+            elif payload.get("remove"):
+                drop = normcase(os.path.abspath(str(payload.get("remove"))))
+                cur = [p for p in cur if normcase(os.path.abspath(p)) != drop]
+
+            clean = []
+            for item in cur:
+                s = str(item or "").strip().rstrip("/")
+                if not s or "\x00" in s:
+                    continue
+                if not s.startswith("/"):
+                    return self._fail(400, "请填写绝对路径，例如 /vol2/1000/片")
+                real = os.path.realpath(s)
+                if real == "/" or real.startswith(("/proc", "/sys", "/dev", "/run")):
+                    return self._fail(400, "这个目录不能作为相册目录")
+                try:
+                    st = os.stat(real)
+                except FileNotFoundError:
+                    return self._fail(400, "目录不存在：" + s)
+                except PermissionError:
+                    return self._fail(400, "应用没有权限读取这个目录：" + s +
+                                      "。可以把它放进共享文件夹，或给应用账号单独授权。")
+                if not stat.S_ISDIR(st.st_mode):
+                    return self._fail(400, "这不是文件夹：" + s)
+                if not os.access(real, os.R_OK | os.X_OK):
+                    return self._fail(400, "目录不可读：" + s)
+                if normcase(real) not in [normcase(x) for x in clean]:
+                    clean.append(real)
+
+            data["roots"] = clean
+            save_settings(self.settings_file, data)
+            # 只替换手填的那部分，系统授权来的目录要留着
+            old_manual = {normcase(p) for p in (prev or [])}
+            keep = [p for p in lib.media_roots if normcase(p) not in old_manual]
+            added = lib.set_roots(keep + clean)
+            return self._json({
+                "ok": True,
+                "roots": list(lib.media_roots),
+                "added": added,
+                "settings": data,
+            })
+
+        # 设置项不针对具体文件，先处理；全局配置只允许管理员改
         if path == "/api/settings":
+            self._require_admin()
             data = load_settings(self.settings_file)
 
             if "cache_dir" in payload:
@@ -2533,15 +2737,29 @@ class Handler(BaseHTTPRequestHandler):
                     "cacheDirs": self._cache_dirs(),
                 })
 
+            if "columns" in payload:
+                try:
+                    cols = int(payload.get("columns"))
+                except (TypeError, ValueError):
+                    return self._fail(400, "显示数量格式不正确")
+                # 只有手机端的三档：较少 2 列 / 适中 3 列 / 较多 4 列
+                if cols < 2 or cols > 4:
+                    return self._fail(400, "显示数量只能是 2、3 或 4 列")
+                data["columns"] = cols
+                save_settings(self.settings_file, data)
+                return self._json({
+                    "ok": True, "settings": data,
+                    "cache": self.thumbs.stats(),
+                    "cacheDirs": self._cache_dirs(),
+                })
+
             save_settings(self.settings_file, data)
-            return self._json({
-                "ok": True, "settings": data,
-                "cache": self.thumbs.stats(),
-                "cacheDirs": self._cache_dirs(),
-            })
 
         if path == "/api/preload":
             action = payload.get("action") or "status"
+            # 启动/暂停预加载会占用 CPU 和磁盘，属于应用级设置，限管理员
+            if action in ("start", "stop"):
+                self._require_admin()
             if action == "start":
                 started = self.preloader.start()
                 return self._json({"ok": True, "started": started,
@@ -2552,6 +2770,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "status": self.preloader.status()})
 
         if path == "/api/cache":
+            self._require_admin()
             if payload.get("prune") is True:
                 result = self.thumbs.prune()
                 return self._json({"ok": True, "prune": result, "stats": self.thumbs.stats()})
@@ -2559,6 +2778,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # 批量删除：{'paths': [...], 'confirm': true}，文件与文件夹均可
         if path == "/api/delete" and isinstance(payload.get("paths"), list):
+            self._require_admin()
             if payload.get("confirm") is not True:
                 return self._fail(400, "缺少二次确认")
             clean = []
@@ -2590,6 +2810,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(lib.remove_favorite(real))
 
         if path == "/api/delete":
+            self._require_admin()
             if payload.get("confirm") is not True:
                 return self._fail(400, "缺少二次确认")
             return self._json(lib.delete(real))
@@ -2708,7 +2929,7 @@ class Handler(BaseHTTPRequestHandler):
         ext = os.path.splitext(full)[1].lower()
         ctype = STATIC_MIME.get(ext, "application/octet-stream")
 
-        if rel in ("index.html", "ultra.html"):
+        if rel in ("index.html", "ultra.html", "callback.html"):
             with open(full, "r", encoding="utf-8") as f:
                 html = f.read()
             base = (self.base_prefix or "") + "/"
@@ -2895,12 +3116,89 @@ def load_config(etc):
     return {}
 
 
-def gather_roots(args, cfg=None):
+# ---------------------------------------------------------------- 飞牛开放接口
+# 后端能力只能由应用服务经系统提供的 Unix Socket 调用，token 由 fnOS 注入到
+# TRIM_API_TOKEN。不要把它写进文件或前端。
+TRIM_API_SOCKET = "/var/run/trim_open_gateway_apiscope.socket"
+
+
+def trim_api(req, appname, data=None, timeout=8):
+    """调用飞牛后端能力，返回 (ok, data 或 错误说明)。"""
+    token = os.environ.get("TRIM_API_TOKEN") or ""
+    if not token:
+        return False, "缺少 TRIM_API_TOKEN（应用未按 api-scope 注册，或系统未注入）"
+    if not os.path.exists(TRIM_API_SOCKET):
+        return False, "系统开放接口 socket 不存在"
+    try:
+        import http.client
+
+        class _UnixConn(http.client.HTTPConnection):
+            def __init__(self):
+                http.client.HTTPConnection.__init__(self, "localhost", timeout=timeout)
+
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(timeout)
+                self.sock.connect(TRIM_API_SOCKET)
+
+        body = json.dumps({
+            "reqId": "fnphotowall-%d" % int(time.time() * 1000),
+            "req": req,
+            "appName": appname,
+            "data": data or {},
+        }).encode("utf-8")
+        conn = _UnixConn()
+        try:
+            conn.request("POST", "/api/v1/trimapp", body, {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + token,
+            })
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        payload = json.loads(raw.decode("utf-8", "replace") or "{}")
+        if payload.get("code") != 0:
+            return False, payload.get("msg") or ("code=%s" % payload.get("code"))
+        return True, payload.get("data") or {}
+    except Exception as e:
+        return False, "%s: %s" % (type(e).__name__, e)
+
+
+def fetch_shared_folders(appname):
+    """查询管理员授权给本应用的目录。"""
+    ok, data = trim_api("trim.file.getSharedAccessibleFolders", appname or "fnphotowall")
+    if not ok:
+        log("getSharedAccessibleFolders failed: %s" % data)
+        return []
+    out = []
+    for p in (data.get("paths") or []):
+        if isinstance(p, str) and os.path.isdir(p):
+            out.append(p)
+    if out:
+        log("shared folders from trim api: %r" % (out,))
+    return out
+
+
+def gather_roots(args, cfg=None, user_settings=None):
     cfg = cfg or {}
+    user_settings = user_settings or {}
     roots = []
+    # 管理员在应用设置里手填的目录优先：文件选择器未必列得到
+    # /volN/<uid>/ 这种个人目录，手填是唯一可靠的兜底。
+    roots += [os.path.abspath(p) for p in (user_settings.get("roots") or [])]
     roots += [os.path.abspath(p) for p in (args.root or [])]
     # 用户授权目录（应用设置里授权后由飞牛注入）
-    roots += split_paths(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS"))
+    env_roots = split_paths(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS"))
+    roots += env_roots
+    # 重装或授权变更后环境变量可能是空的，界面就会一直显示「未授权文件夹」。
+    # 这种情况下直接向系统查询当前授权结果，而不是就地认输。
+    # 已经手填过目录就不再自动补共享目录，免得把 appshare 之类带进相册。
+    if not env_roots and not (args.root or []) and not (user_settings.get("roots") or []):
+        roots += fetch_shared_folders(getattr(args, "appname", "") or "fnphotowall")
     if not roots:
         roots += split_paths(os.environ.get("PHOTOWALL_ROOTS"))
     # 配置文件里也可以写死/补充
@@ -2989,7 +3287,7 @@ def main():
     os.makedirs(args.data, exist_ok=True)
     cfg = load_config(args.etc)
     user_settings = load_settings(os.path.join(args.data, "settings.json"))
-    roots = gather_roots(args, cfg)
+    roots = gather_roots(args, cfg, user_settings)
     fav_dir = gather_fav_dir(args)
     trash_dir = gather_trash_dir(args)
 
@@ -3022,10 +3320,16 @@ def main():
     Handler.library = lib
     Handler.static_dir = os.path.realpath(args.static)
     Handler.base_prefix = args.prefix if args.prefix is not None else "/app/%s" % args.appname
+    Handler.appname = args.appname
     Handler.settings_file = os.path.join(args.data, "settings.json")
     Handler.data_dir = os.path.abspath(args.data)
     Handler.share_paths = split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS"))
     Handler.started_at = time.time()
+
+    if not lib.media_roots:
+        log("no roots: 尚未授权任何目录，等待管理员在应用内授权")
+    else:
+        log("roots ready: %r" % (lib.media_roots,))
 
     # 先绑定 socket 与端口，启动探测能立刻通过；缩略图索引（首次要扫盘）放到监听之后。
     # 之前顺序相反，扫描超时就会因「socket 不存在」被误判为启动失败。

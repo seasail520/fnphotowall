@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>授权结果</title>
+<base href="{{BASE}}">
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: #0a0b0e; color: #e8e9ee;
+    font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  }
+  .box { text-align: center; padding: 24px; }
+  .state { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+  .note { color: #9aa0ab; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="state" id="state">正在读取授权结果…</div>
+  <div class="note" id="note"></div>
+</div>
+<script type="module">
+  const baseEl = document.querySelector('base');
+  const BASE = new URL(baseEl.href, location.href).pathname.replace(/\/+$/, '');
+  const setState = (s, n) => {
+    document.getElementById('state').textContent = s;
+    document.getElementById('note').textContent = n || '';
+  };
+  const post = (path, body) => fetch(BASE + path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  }).then(async r => {
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) throw new Error(j.error || ('HTTP ' + r.status));
+    return j;
+  });
+
+  const paths = [];
+  try {
+    const mod = await import(BASE + '/assets/trim-app.js');
+    const TrimApp = mod.TrimApp || mod.default;
+    const sdk = new TrimApp();
+    const result = sdk.parseAppAuthCallback(location.href) || {};
+    const list = result.path;
+    if (Array.isArray(list)) paths.push(...list.filter(p => typeof p === 'string' && p));
+    if (result.status === 'error') {
+      setState('授权未完成', result.error === 'access_denied' ? '已取消授权。' : String(result.error || ''));
+    }
+  } catch (e) {
+    // 解析失败不致命：下面还会让服务端再查一次系统记录
+  }
+
+  try {
+    if (paths.length) {
+      // 授权结果是飞牛通过 redirectUri 的 path 参数带回来的，必须自己存。
+      // getUserAccessibleFolders 是「应用中心授权」的另一套记录，这里永远是空的。
+      await post('/api/roots', { roots: paths });
+      setState('已授权', '正在返回相册…');
+    } else {
+      await post('/api/auth/reload', {});
+      setState('已授权', '正在返回相册…');
+    }
+  } catch (e) {
+    setState('授权未生效', String(e && e.message || e));
+  }
+
+  // 通知打开本页的原窗口，然后回到相册
+  setTimeout(() => {
+    try {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage({ type: 'fnphotowall:auth-result' }, location.origin);
+      }
+    } catch (e) {}
+    location.replace(BASE + '/');
+  }, 1200);
+</script>
+</body>
+</html>

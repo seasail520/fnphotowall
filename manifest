@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.5.7
+version               = 1.6.0
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -10,6 +10,6 @@ os_min_version        = 1.0.0
 desktop_uidir         = ui
 desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
-service_port          = 8897
-checkport             = true
-changelog             = v1.5.7：性能与稳定性修复。首屏接口不再对全量十几万条算缩略图标记（冷启动 10.3s → 2.0s）；limit<=0 不再返回全量、单次上限收到 500；列表尺寸优先取索引值，避免逐条读图片头；文件响应补 nosniff 与 CSP；启动脚本 status 不再把 shell 命令误判为服务。
+checkport             = false
+micro_app             = true
+changelog             = v1.6.0：新增「主页显示数量」三档设置（较少 2 列 / 适中 3 列 / 较多 4 列），手机端瀑布流可直接双指捏合切换，设置项与手势状态实时同步；移除设置里的「添加相册目录」入口，相册目录统一由授权选择器写入；卸载时新增数据处理向导，可选择保留数据、清空缩略图或清空全部数据，清空类操作需二次确认。安装向导新增提示：安装后需到「应用中心 → 已安装 → 瀑布相册 → 应用设置 → 可访问文件」添加要访问的文件夹。
