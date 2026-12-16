@@ -312,12 +312,12 @@
     </div>
 
     <div class="set-group">
-      <div class="set-title"><span>主页显示数量</span><b id="colsNow">适中 · 3 列</b></div>
-      <p class="set-desc">手机端瀑布流每行显示几张图片。选择后立即生效；在主页双指捏合也能随时调节。</p>
+      <div class="set-title"><span>主页显示数量</span><b id="colsNow">适中</b></div>
+      <p class="set-desc">控制瀑布流每行显示的数量。手机、平板和电脑上都会生效；手机上也可以在主页双指捏合随时调节。</p>
       <div class="seg" id="colsOptions">
-        <button data-cols="2">较少 · 2 列</button>
-        <button data-cols="3">适中 · 3 列</button>
-        <button data-cols="4">较多 · 4 列</button>
+        <button data-cols="2">较少</button>
+        <button data-cols="3">适中</button>
+        <button data-cols="4">较多</button>
       </div>
     </div>
 
@@ -325,6 +325,17 @@
       <div class="set-title"><span>缓存位置</span><b id="cacheDirNow">读取中…</b></div>
       <p class="set-desc">缩略图存放的文件夹，建议放在容量大的磁盘。切换后旧缓存会自动清理并重建。</p>
       <div class="path-list" id="cacheDirList"></div>
+    </div>
+
+    <div class="set-group">
+      <div class="set-title"><span>删除文件暂存位置</span><b id="trashNow">读取中…</b></div>
+      <p class="set-desc">在相册里删除的照片不是马上销毁，而是移到这里，之后还能在文件管理里找回。默认使用相册自带回收站，也可以选择其他文件夹。</p>
+      <div class="path-list" id="trashDirList"></div>
+      <div class="pre-actions">
+        <button class="btn primary" id="trashPick">选择文件夹…</button>
+        <button class="btn ghost" id="trashReset">恢复相册自带回收站</button>
+      </div>
+      <button class="btn ghost wide" id="trashClear">清空暂存文件</button>
     </div>
 
     <div class="set-group">

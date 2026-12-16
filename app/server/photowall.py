@@ -723,10 +723,14 @@ class ThumbNails:
                 self.inflight.pop(out, None)
 
     def _dispatcher(self):
+        # 后台预取只占少量并发，其余线程留给用户正在看的图（/api/thumb 实时请求）。
+        # 以前按 workers*2 一直把线程池塞满，用户请求永远排在预取队列后面，
+        # 表现为「换一批要等整页几十张缩略图都生成完才显示」。
+        bg_limit = max(1, min(2, self.workers - 1))
         while not self._stop.is_set():
             item = None
             with self.guard:
-                if self.queue and len(self.inflight) < self.workers * 2:
+                if self.queue and len(self.inflight) < bg_limit:
                     item = self.queue.popleft()
                     self.queued.discard(item[1])
             if item is None:
@@ -832,12 +836,18 @@ class ThumbNails:
         """把一页媒体排进预生成队列：图片全排，视频封面只排前若干个（ffmpeg 较慢）。"""
         if not items:
             return
+        picked = []
         v = 0
         for it in items:
             if it.get("kind") == "video":
                 if v >= video_limit:
                     continue
                 v += 1
+            picked.append(it)
+        # front=True 是逐个 appendleft 插队首，必须按倒序入队，items[0] 才会排在最前面
+        if front:
+            picked.reverse()
+        for it in picked:
             self.prefetch(it["path"], width, it.get("kind") or "image",
                           it.get("mtime"), front)
 
@@ -1168,7 +1178,7 @@ class Library:
 
         # 暂存区：删除不落盘销毁，而是移动到此处，由用户在文件管理器里手动清理。
         # 默认放在应用共享目录（文件管理器可见），不可写时退回运行数据目录。
-        self.trash_dir = os.path.abspath(trash_dir) if trash_dir else os.path.join(data_dir, "回收站")
+        self.trash_dir = os.path.abspath(trash_dir) if trash_dir else default_trash_dir(data_dir)
         try:
             os.makedirs(self.trash_dir, exist_ok=True)
             probe = os.path.join(self.trash_dir, ".write-probe")
@@ -1177,7 +1187,7 @@ class Library:
             os.remove(probe)
         except OSError as e:
             log("trash dir not writable (%s), fallback to data dir: %s" % (self.trash_dir, e))
-            self.trash_dir = os.path.join(data_dir, "回收站")
+            self.trash_dir = default_trash_dir(data_dir)
             os.makedirs(self.trash_dir, exist_ok=True)
 
     # ---------- 收藏记录 ----------
@@ -2243,52 +2253,12 @@ class Library:
             owner = str(st.st_uid)
         return (owner, "%04o" % (st.st_mode & 0o7777))
 
-    # ---------- 飞牛文件系统回收站 /volN/<uid>/.@#local/trash ----------
-    @staticmethod
-    def find_fn_trash(path):
-        """向上查找飞牛回收站。返回 (trash_dir, user_root)，找不到返回 (None, None)。"""
-        p = os.path.dirname(os.path.abspath(path))
-        while True:
-            cand = os.path.join(p, ".@#local")
-            if os.path.isdir(cand):
-                return os.path.join(cand, "trash"), p
-            parent = os.path.dirname(p)
-            if parent == p:
-                return None, None
-            p = parent
-
-    @staticmethod
-    def _fn_trash_target(path, trash, user_root):
-        """回收站内的落点：保留相对用户根目录的路径，同名加序号。"""
-        rel = os.path.relpath(path, user_root)
-        dst = os.path.join(trash, rel)
-        if os.path.exists(dst):
-            base, ext = os.path.splitext(dst)
-            n = 1
-            while os.path.exists(dst):
-                dst = "%s (%d)%s" % (base, n, ext)
-                n += 1
-        return dst
-
-    def _move_to_fn_trash(self, path):
-        """移入飞牛回收站。成功返回 (落点, None)，失败返回 (None, 原因)。"""
-        trash, user_root = self.find_fn_trash(path)
-        if not trash:
-            return None, "未找到 .@#local/trash"
-        if within(path, trash):
-            return None, "文件已在回收站内"
-        dst = self._fn_trash_target(path, trash, user_root)
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(path, dst)
-        except PermissionError as e:
-            return None, ("回收站无写权限（%s）。需要给应用用户 fnphotowall 授予 "
-                          "「%s」的读写权限" % (e.strerror or e, trash))
-        except OSError as e:
-            if os.path.exists(dst) and not os.path.exists(path):
-                return dst, None
-            return None, str(e)
-        return dst, None
+    # 注：不写飞牛系统回收站 /volN/<uid>/.@#local/trash。
+    # 飞牛没有给第三方应用开放「登记回收站」的能力（api-scope 里只有
+    # trim.file.userAccess / sharedAccess / userAcl / path 四个读类接口），
+    # 直接 mv 进去的文件缺少 user.trim-trashbin-record 属性：系统回收站界面
+    # 不会显示，清空与过期清理也不处理，文件会一直占着空间，用户还会以为
+    # 已经删干净或者以为丢失。删除统一落到应用共享目录下的「回收站」。
 
     def _trash_target(self, path):
         """算出暂存区内的落点。保留它在所属相册目录下的相对路径，便于辨认来源。"""
@@ -2323,17 +2293,13 @@ class Library:
         return dst
 
     def _move_to_trash(self, path):
-        """移入回收站。优先飞牛文件系统回收站，失败回退应用暂存区。
-        返回 (落点, 'fn'|'app', 回退原因)。"""
-        fn_dst, fn_err = self._move_to_fn_trash(path)
-        if fn_dst:
-            return fn_dst, "fn", None
-
+        """移入应用回收站，保留原相册下的相对路径便于辨认来源。
+        返回 (落点, 'app', 说明)。"""
         dst = self._trash_target(path)
         try:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
         except OSError as e:
-            raise ValueError("无法创建暂存目录 %s：%s" % (os.path.dirname(dst), e))
+            raise ValueError("无法创建回收站目录 %s：%s" % (os.path.dirname(dst), e))
         try:
             shutil.move(path, dst)
         except PermissionError:
@@ -2348,11 +2314,11 @@ class Library:
         except OSError as e:
             if os.path.exists(dst):
                 raise ValueError(
-                    "「%s」已复制到暂存区，但原位置未能删除（%s）。"
+                    "「%s」已复制到回收站，但原位置未能删除（%s）。"
                     "请在文件管理器中手动清理原目录。" % (os.path.basename(path), e)
                 )
-            raise ValueError("移动到暂存区失败：%s" % e)
-        return dst, "app", fn_err
+            raise ValueError("移动到回收站失败：%s" % e)
+        return dst, "app", None
 
     def _drop_from_index(self, path):
         """删除后立即从内存索引里移除，避免后台重扫完成前接口返回中间态（比如整屏变空）。"""
@@ -2479,6 +2445,34 @@ class Handler(BaseHTTPRequestHandler):
                                 self.library.media_roots if self.library else [],
                                 self.share_paths,
                                 self.thumbs.base if self.thumbs else "")
+
+    def _trash_info(self):
+        """当前删除暂存文件夹的状态（路径、是否默认、文件数与占用）。"""
+        lib = self.library
+        tdir = os.path.realpath(lib.trash_dir)
+        ddir = os.path.realpath(default_trash_dir(self.data_dir))
+        count = 0
+        total = 0
+        try:
+            for dp, _dn, fns in os.walk(tdir):
+                for fn in fns:
+                    if dp == tdir and fn == TRASH_MARK:
+                        continue
+                    try:
+                        total += os.path.getsize(os.path.join(dp, fn))
+                        count += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return {
+            "dir": tdir,
+            "defaultDir": ddir,
+            "isDefault": normcase(tdir) == normcase(ddir),
+            "count": count,
+            "bytes": total,
+            "bytesText": human_size(total),
+        }
 
     # ---------------- 身份与鉴权 ----------------
     # 网关校验登录态后才转发请求，并把身份放进这几个头。应用只监听 Unix socket，
@@ -2812,6 +2806,7 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": merged,
                 "cache": self.thumbs.stats(),
                 "cacheDirs": self._cache_dirs(),
+                "trash": self._trash_info(),
             })
 
         if path == "/api/roots":
@@ -2914,6 +2909,50 @@ class Handler(BaseHTTPRequestHandler):
     def _api_post(self, path, payload):
         lib = self.library
 
+        if path == "/api/trash/clear":
+            self._require_admin()
+            tdir = os.path.realpath(lib.trash_dir)
+            ddir = os.path.realpath(default_trash_dir(self.data_dir))
+            # 只清理由本应用管理的目录：默认回收站，或带暂存标记的自定义目录
+            if normcase(tdir) != normcase(ddir) and not _trash_marked(tdir):
+                return self._fail(400, "当前暂存目录不是本应用创建的，已拒绝清空")
+            if not os.path.isdir(tdir):
+                return self._json({"ok": True, "removed": 0, "failed": 0,
+                                   "freed": 0, "freedText": "0 B",
+                                   "trash": self._trash_info()})
+            try:
+                entries = list(os.scandir(tdir))
+            except OSError as e:
+                return self._fail(400, "无法读取暂存目录：%s" % e)
+            removed = 0
+            failed = 0
+            freed = 0
+            for ent in entries:
+                if ent.name == TRASH_MARK:
+                    continue
+                try:
+                    if ent.is_dir(follow_symlinks=False):
+                        for dp, _dn, fns in os.walk(ent.path):
+                            for fn in fns:
+                                try:
+                                    freed += os.path.getsize(os.path.join(dp, fn))
+                                except OSError:
+                                    pass
+                        shutil.rmtree(ent.path)
+                    else:
+                        try:
+                            freed += os.path.getsize(ent.path)
+                        except OSError:
+                            pass
+                        os.remove(ent.path)
+                    removed += 1
+                except OSError as e:
+                    failed += 1
+                    log("trash clear failed %s: %s" % (ent.name, e))
+            return self._json({"ok": True, "removed": removed, "failed": failed,
+                               "freed": freed, "freedText": human_size(freed),
+                               "trash": self._trash_info()})
+
         if path == "/api/auth/reload":
             self._require_admin()
             return self._json(self._reload_roots())
@@ -2977,6 +3016,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self._require_admin()
             data = load_settings(self.settings_file)
+
+            if "trash_dir" in payload:
+                tdir, err = check_trash_dir(payload.get("trash_dir") or "",
+                                            self.data_dir, lib.all_roots(), [lib.fav_dir])
+                if err:
+                    return self._fail(400, err)
+                lib.trash_dir = tdir
+                if normcase(tdir) == normcase(default_trash_dir(self.data_dir)):
+                    data.pop("trash_dir", None)
+                else:
+                    data["trash_dir"] = tdir
+                save_settings(self.settings_file, data)
+                return self._json({
+                    "ok": True, "settings": data,
+                    "trash": self._trash_info(),
+                    "cache": self.thumbs.stats(),
+                    "cacheDirs": self._cache_dirs(),
+                })
 
             if "cache_dir" in payload:
                 target = payload.get("cache_dir") or ""
@@ -3383,6 +3440,92 @@ def cache_candidates(default_base, media_roots, share_paths, current_base):
     return items
 
 
+TRASH_MARK = ".fnphotowall-trash"
+
+
+def default_trash_dir(data_dir):
+    return os.path.join(data_dir, "回收站")
+
+
+def _trash_marked(path):
+    try:
+        return os.path.isfile(os.path.join(path, TRASH_MARK))
+    except OSError:
+        return False
+
+
+def check_trash_dir(target, data_dir, media_roots, fav_dirs):
+    """校验并把 target 准备成可用的暂存目录；返回 (绝对路径 or None, 错误文案 or None)。
+
+    防误删规则：
+      * 不允许相册目录、收藏夹、运行目录本身或它们的上级/内部；
+      * 只接受默认回收站、尚不存在的目录、空文件夹，或之前已带暂存标记的文件夹；
+      * 已有其他内容的目录一律拒绝，避免「清空暂存」误删用户数据。
+    """
+    default = os.path.realpath(default_trash_dir(data_dir))
+    target = str(target or "").strip()
+    if not target:
+        p = default
+    else:
+        if "\x00" in target:
+            return None, "路径不合法"
+        if not os.path.isabs(target):
+            return None, "请填写绝对路径"
+        p = os.path.realpath(target)
+
+    if normcase(p) == normcase(default):
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError as e:
+            return None, "无法创建回收站目录：%s" % e
+        return p, None
+
+    if p in ("/", "/vol1", "/vol2", "/vol3", "/vol4", "/vol5", "/vol6",
+             "/usr", "/etc", "/var", "/tmp", "/home", "/root", "/opt",
+             "/mnt", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+             "/proc", "/sys", "/dev"):
+        return None, "不能使用系统目录作为暂存位置"
+    if p.count(os.sep) < 2:
+        return None, "路径太浅，不能作为暂存位置"
+
+    guards = [os.path.realpath(data_dir)]
+    guards += [os.path.realpath(r) for r in (media_roots or []) if r]
+    guards += [os.path.realpath(d) for d in (fav_dirs or []) if d]
+    for g in guards:
+        if within(g, p):
+            return None, "不能选择相册、收藏夹或运行目录本身/上级作为暂存位置"
+    for r in guards[1:]:
+        if within(p, r):
+            return None, "暂存位置不能放在相册或收藏夹内部"
+
+    if os.path.exists(p) and not os.path.isdir(p):
+        return None, "所选路径不是文件夹"
+    try:
+        os.makedirs(p, exist_ok=True)
+    except OSError as e:
+        return None, "无法创建暂存文件夹：%s" % e
+    if not _trash_marked(p):
+        try:
+            others = [n for n in os.listdir(p) if n != TRASH_MARK]
+        except OSError as e:
+            return None, "无法读取该文件夹：%s" % e
+        if others:
+            return None, "该文件夹里已有文件，不能直接用作暂存位置（请选空文件夹或新建一个）"
+    try:
+        probe = os.path.join(p, ".fnphotowall-probe")
+        with open(probe, "w") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        return None, "该文件夹不可写（%s），请检查访问权限后再选" % e
+    try:
+        with open(os.path.join(p, TRASH_MARK), "w") as f:
+            f.write("fnphotowall trash folder\n")
+    except OSError as e:
+        return None, "无法写入暂存目录：%s" % e
+    return p, None
+
+
 def load_config(etc):
     if not etc:
         return {}
@@ -3570,7 +3713,8 @@ def main():
     user_settings = load_settings(os.path.join(args.data, "settings.json"))
     roots = gather_roots(args, cfg, user_settings)
     fav_dir = gather_fav_dir(args)
-    trash_dir = gather_trash_dir(args)
+    # 用户在设置里指定过暂存文件夹时优先用设置值（重启后仍生效），否则走默认回收站
+    trash_dir = user_settings.get("trash_dir") or gather_trash_dir(args)
 
     try:
         thumb_gb = float(args.thumb_gb or user_settings.get("cache_limit_gb")

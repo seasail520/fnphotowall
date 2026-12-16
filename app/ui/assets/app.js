@@ -121,15 +121,23 @@
     }
     columns(width) {
       const w = window.innerWidth || width;
-      // 窄屏（手机）用固定列数，三档 2/3/4 由设置或捏合手势决定
-      if (this.fixedCols && w <= 720) {
+      const gap = this.gap;
+      // 窄屏（手机）：固定 2/3/4 列，由设置或双指捏合决定
+      if (w <= 720 && this.fixedCols) {
         return clamp(this.fixedCols, 2, 4);
       }
       let base = this.opts.minCol;
       if (w <= 480) base = 152;
       else if (w <= 720) base = 176;
       else if (w <= 1080) base = 238;
-      return clamp(Math.floor((width + this.gap) / (base + this.gap)) || 1, 1, this.opts.maxCols);
+      let cols = clamp(Math.floor((width + gap) / (base + gap)) || 1, 1, this.opts.maxCols);
+      // 平板/电脑（含横屏）：档位在自适应基准上缩放，适中保持原来的基准列数
+      if (w > 720 && this.fixedCols) {
+        const level = clamp(this.fixedCols, 2, 4);
+        if (level !== 3) cols = Math.round(cols * (level === 2 ? 0.72 : 1.35));
+        return clamp(cols, 2, this.opts.maxCols);
+      }
+      return cols;
     }
     clear() {
       this.cards = [];
@@ -307,8 +315,8 @@
   const search = { q: '', files: [], folders: [], seq: 0, timer: 0, base: '' };
 
   const grids = {
-    photo: new Masonry($('#grid-photo'), { minCol: 288, gap: 12, maxCols: 6 }),
-    video: new Masonry($('#grid-video'), { minCol: 288, gap: 12, maxCols: 6 }),
+    photo: new Masonry($('#grid-photo'), { minCol: 288, gap: 12, maxCols: 10 }),
+    video: new Masonry($('#grid-video'), { minCol: 288, gap: 12, maxCols: 10 }),
     folder: new Masonry($('#grid-folder-files'), { minCol: 168, gap: 10, maxCols: 8 })
   };
 
@@ -460,11 +468,67 @@
     }
   }
 
-  /* ---------- 主页显示数量（手机端列数） ---------- */
+  /* ---------- 删除文件暂存位置 ---------- */
+  function renderTrash(t) {
+    if (!t) return;
+    const box = $('#trashDirList');
+    const now = $('#trashNow');
+    if (now) now.textContent = t.isDefault ? '相册自带回收站' : '自定义文件夹';
+    if (box) {
+      box.innerHTML = '';
+      const item = document.createElement('div');
+      item.className = 'path-item is-on';
+      item.innerHTML = '<span class="pi-radio"></span><span class="pi-main"><b></b><i></i></span><span class="pi-meta"></span>';
+      item.querySelector('b').textContent = t.isDefault ? '相册自带回收站' : '自定义文件夹';
+      item.querySelector('i').textContent = t.dir || '';
+      item.querySelector('.pi-meta').textContent = t.count
+        ? (t.count + ' 项 · ' + (t.bytesText || '0 B'))
+        : '空';
+      box.appendChild(item);
+    }
+    const reset = $('#trashReset');
+    if (reset) reset.disabled = !!t.isDefault;
+    const clr = $('#trashClear');
+    if (clr) clr.disabled = !t.count;
+  }
+
+  async function resetTrashDir() {
+    const btn = $('#trashReset');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await post('/api/settings', { trash_dir: '' });
+      renderTrash(r.trash);
+      toast('已恢复为相册自带回收站');
+    } catch (e) {
+      toast('切换失败：' + e.message, true);
+      refreshSettings();
+    }
+  }
+
+  async function clearTrashDir() {
+    const ok = await confirmBox('清空暂存文件',
+      '将永久删除暂存文件夹内的<b>全部文件</b>，删除后无法找回；相册里的照片不受影响。',
+      '清空', 'danger');
+    if (!ok) return;
+    const btn = $('#trashClear');
+    if (btn) { btn.disabled = true; btn.textContent = '清空中…'; }
+    try {
+      const r = await post('/api/trash/clear', {});
+      renderTrash(r.trash);
+      toast(r.removed ? '已清空 ' + r.removed + ' 项，释放 ' + (r.freedText || '0 B') : '暂存文件夹已经是空的');
+    } catch (e) {
+      toast('清空失败：' + e.message, true);
+      if (btn) btn.disabled = false;
+    } finally {
+      if (btn) btn.textContent = '清空暂存文件';
+    }
+  }
+
+  /* ---------- 主页显示数量 ---------- */
   const COLS_KEY = 'fnphotowall.cols';
   const COLS_MIN = 2;
   const COLS_MAX = 4;
-  const COLS_TXT = { 2: '较少 · 2 列', 3: '适中 · 3 列', 4: '较多 · 4 列' };
+  const COLS_TXT = { 2: '较少', 3: '适中', 4: '较多' };
   let serverCols = 0;   // 服务端保存的值，仅在本地没有记录时作为初始值
   // 这个标志要在任何写入 localStorage 之前定下来，否则首屏写一次默认值
   // 就会被当成「用户已经选过」，服务端保存的档位再也读不进来
@@ -556,11 +620,11 @@
       const cur = getCols();
       const next = clampCols(cur + dir);
       if (next === cur) {
-        toast(dir > 0 ? '已经是最多 ' + COLS_MAX + ' 列' : '已经是最少 ' + COLS_MIN + ' 列');
+        toast(dir > 0 ? '已经是最多' : '已经是最少');
         return;
       }
       setCols(next);
-      toast('每行 ' + next + ' 张');
+      toast('显示数量：' + (COLS_TXT[next] || next));
     }
   }
 
@@ -569,6 +633,7 @@
       const d = await api('/api/settings');
       renderCacheInfo(d.cache);
       renderCacheDirs(d.cacheDirs);
+      renderTrash(d.trash);
       const saved = Number((d.settings && d.settings.columns) || 0);
       if (saved) {
         serverCols = clampCols(saved);
@@ -664,9 +729,13 @@
   $$('#colsOptions button').forEach(btn => {
     btn.addEventListener('click', () => {
       const n = setCols(Number(btn.dataset.cols));
-      toast('主页改为每行 ' + n + ' 张');
+      toast('显示数量：' + (COLS_TXT[n] || n));
     });
   });
+
+  $('#trashPick').addEventListener('click', () => pickFolder('trash'));
+  $('#trashReset').addEventListener('click', resetTrashDir);
+  $('#trashClear').addEventListener('click', clearTrashDir);
 
   $$('#cacheOptions button').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -843,9 +912,9 @@
     if (!items.length) return;
     const dirs = items.filter(i => i.isDir).length;
     const ok = await confirmBox('移入回收站',
-      '<b>' + items.length + '</b> 项将被移入<b>回收站</b>' +
+      '<b>' + items.length + '</b> 项将被移入<b>应用回收站</b>' +
       (dirs ? '（含 <b>' + dirs + '</b> 个文件夹及其全部内容）' : '') +
-      '。<br>文件只是换了位置，可在飞牛「回收站」里还原。',
+      '。<br>文件只是换了位置，可在「设置 → 删除文件暂存位置」指向的文件夹里找回。',
       '移入回收站', 'move');
     if (!ok) return;
 
@@ -2363,7 +2432,7 @@
     if (!item) return;
     const ok = await confirmBox(
       '移入回收站',
-      '<b>' + escapeHtml(item.name) + '</b><br>文件将移入飞牛「回收站」，可在那里还原。',
+      '<b>' + escapeHtml(item.name) + '</b><br>文件将移入应用回收站，可在「设置 → 删除文件暂存位置」指向的文件夹里找回。',
       '移入回收站', 'move'
     );
     if (!ok) return;
@@ -2372,8 +2441,7 @@
     try {
       const r = await post('/api/delete', { path: item.path, confirm: true });
       removeItemEverywhere(item.path);
-      toast(r.where === 'fn' ? '已移入回收站'
-        : '已移入应用暂存区（系统回收站不可写' + (r.note ? '：' + r.note : '') + '）');
+      toast('已移入应用回收站' + (r.note ? '（' + r.note + '）' : ''));
 
       const v = state.viewer;
       if (!v.items.length) { closeViewer(); }
@@ -2625,9 +2693,9 @@
     }
   }
 
-  // 调用飞牛的文件选择器，把管理员选的目录授权给本应用
-  async function pickSharedFolder() {
-    const btn = $('#authPick');
+  // 调用飞牛的文件选择器：mode='root' 选相册授权目录，mode='trash' 选删除文件暂存文件夹
+  async function pickFolder(mode) {
+    const btn = mode === 'trash' ? $('#trashPick') : $('#authPick');
     const label = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '正在打开…'; }
     try {
@@ -2640,7 +2708,7 @@
         directory: true,
         sidebarGroup: sidebarGroup,
         redirectUri: BASE + '/callback.html',
-        state: 'pick-' + Date.now(),
+        state: (mode === 'trash' ? 'trash-' : 'pick-') + Date.now(),
       };
 
       // 授权页要开在独立窗口或顶层。开在微应用的 iframe 里会被宿主的
@@ -2681,11 +2749,16 @@
       }
       if (!openAuth(url)) throw new Error('浏览器拦截了新窗口，请允许弹窗后重试');
     } catch (e) {
-      toast('无法打开授权选择器：' + e.message, true);
+      toast('无法打开选择器：' + e.message, true);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = label || '选择相册文件夹'; syncAuthUI(); }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = label || (mode === 'trash' ? '选择文件夹…' : '选择相册文件夹');
+        syncAuthUI();
+      }
     }
   }
+  function pickSharedFolder() { return pickFolder('root'); }
 
   function boot() {
     document.body.dataset.view = 'photo';
@@ -2719,6 +2792,11 @@
     window.addEventListener('message', e => {
       if (e.origin !== location.origin) return;
       if (!e.data || e.data.type !== 'fnphotowall:auth-result') return;
+      if (e.data.mode === 'trash') {
+        // 选暂存文件夹：只刷新设置面板里的路径，不动相册列表
+        refreshSettings();
+        return;
+      }
       loadAuthState();
       loadCounts();
       loadFeed('photo', true);

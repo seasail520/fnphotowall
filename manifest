@@ -1,5 +1,5 @@
 appname               = fnphotowall
-version               = 1.6.1
+version               = 1.6.4
 display_name          = 瀑布相册
 desc                  = 飞牛 NAS 瀑布流相册。以瀑布流随机浏览照片与视频，支持大图查看、收藏、删除与拍摄参数详情，并提供资源管理器风格的文件夹导航。
 platform              = all
@@ -12,4 +12,4 @@ desktop_applaunchname = fnphotowall.Application
 ctl_stop              = true
 checkport             = false
 micro_app             = true
-changelog             = v1.6.1：修复取消收藏时收藏副本残留（p.jpg 不删导致重复收藏生成 p (1).jpg、原图删除后留孤儿副本），收藏映射与磁盘启动时自动对齐；修复个人目录被并入全局根、导致 A 账号能看到 B 账号相册的越权问题，媒体列表、原图、缩略图、搜索均按登录 uid 隔离；收紧鉴权：app.sock 不再 0666（0660 + 仅给网关注 ACL），用 SO_PEERCRED 校验对端身份，管理员头需与 Administrators 组核对，uid 必须是真实账号；收藏夹索引补齐 paths 导致的数量不刷新、收藏夹副本误显示未收藏、收藏夹内搜索为空一并修复。
+changelog             = v1.6.4：换一批更快出图：缩略图后台预取不再占满线程池，实时请求优先，首屏加载出一张就显示一张；显示数量三档（较少/适中/较多）在平板、电脑横屏同样生效，去掉「列」数描述；设置新增「删除文件暂存位置」，可用系统文件管理选择文件夹，并支持一键清空暂存文件（二次确认）。v1.6.3：修复安装失败。飞牛当前版本的安装器在执行 cmd 脚本时使用应用的运行身份，而 run-as=package 的应用账号无法穿越 /vol1/appcenter-downloads（750 root），导致 fork/exec install_init 报 permission denied。改用 run-as=root 执行安装脚本，服务本身仍由 cmd/main 通过 runuser 降权到应用账号运行，运行身份不变。v1.6.2：删除改为统一移入应用回收站（应用共享目录下的「回收站」），不再写入飞牛系统回收站目录。

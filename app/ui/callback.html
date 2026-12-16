@@ -40,11 +40,13 @@
   });
 
   const paths = [];
+  let authState = '';
   try {
     const mod = await import(BASE + '/assets/trim-app.js');
     const TrimApp = mod.TrimApp || mod.default;
     const sdk = new TrimApp();
     const result = sdk.parseAppAuthCallback(location.href) || {};
+    authState = String(result.state || '');
     const list = result.path;
     if (Array.isArray(list)) paths.push(...list.filter(p => typeof p === 'string' && p));
     if (result.status === 'error') {
@@ -54,8 +56,17 @@
     // 解析失败不致命：下面还会让服务端再查一次系统记录
   }
 
+  // state 以 trash- 开头的是「选择删除文件暂存文件夹」，不能当成相册授权目录
+  const isTrash = authState.indexOf('trash-') === 0;
   try {
-    if (paths.length) {
+    if (isTrash) {
+      if (!paths.length) {
+        setState('未选择文件夹', '已取消。');
+      } else {
+        await post('/api/settings', { trash_dir: paths[0] });
+        setState('暂存位置已更新', paths[0] + ' · 正在返回相册…');
+      }
+    } else if (paths.length) {
       // 授权结果是飞牛通过 redirectUri 的 path 参数带回来的，必须自己存。
       // getUserAccessibleFolders 是「应用中心授权」的另一套记录，这里永远是空的。
       await post('/api/roots', { roots: paths });
@@ -65,18 +76,18 @@
       setState('已授权', '正在返回相册…');
     }
   } catch (e) {
-    setState('授权未生效', String(e && e.message || e));
+    setState(isTrash ? '设置暂存位置失败' : '授权未生效', String(e && e.message || e));
   }
 
   // 通知打开本页的原窗口，然后回到相册
   setTimeout(() => {
     try {
       if (window.opener && !window.opener.closed) {
-        window.opener.postMessage({ type: 'fnphotowall:auth-result' }, location.origin);
+        window.opener.postMessage({ type: 'fnphotowall:auth-result', mode: isTrash ? 'trash' : 'root' }, location.origin);
       }
     } catch (e) {}
     location.replace(BASE + '/');
-  }, 1200);
+  }, 1600);
 </script>
 </body>
 </html>
